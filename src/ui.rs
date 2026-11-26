@@ -504,6 +504,9 @@ pub fn collect_placements(app: &mut App, area: Rect) {
                     ),
                 }
             }
+            // Rows have no covers to place, but the cursor still has to
+            // follow the list as it is walked.
+            FavoritePane::Tracks => app.ensure_favorite_track_visible(main.height),
         },
         View::ListenLater => {
             app.ensure_listen_visible(main.width, main.height);
@@ -802,6 +805,7 @@ fn draw_view_header(frame: &mut Frame, app: &App, area: Rect) {
             match app.favorites_pane {
                 FavoritePane::Albums => app.favorites.len(),
                 FavoritePane::Artists => app.favorite_artists.len(),
+                FavoritePane::Tracks => app.favorite_tracks.len(),
             }
         ),
         View::ListenLater => format!("{}", app.listen_albums.len()),
@@ -843,7 +847,11 @@ fn draw_view_header(frame: &mut Frame, app: &App, area: Rect) {
     // one on screen: a page whose only label is "Starred" would leave the
     // artists half of it unfindable.
     if app.view == View::Favorites {
-        for pane in [FavoritePane::Albums, FavoritePane::Artists] {
+        for pane in [
+            FavoritePane::Albums,
+            FavoritePane::Artists,
+            FavoritePane::Tracks,
+        ] {
             spans.push(Span::styled(" · ", Style::default().fg(MUTED)));
             let style = if pane == app.favorites_pane {
                 Style::default()
@@ -1334,7 +1342,14 @@ fn draw_artist_songs(frame: &mut Frame, app: &App, area: Rect) {
             paint_bar(frame, row);
         }
         frame.render_widget(
-            Paragraph::new(track_line(index + 1, song, &artist, selected, area.width)),
+            Paragraph::new(track_line(
+                index + 1,
+                song,
+                &artist,
+                selected,
+                area.width,
+                song.starred.is_some(),
+            )),
             row,
         );
     }
@@ -1572,6 +1587,7 @@ fn draw_pane_title(frame: &mut Frame, label: &str, pane: Rect, focused: bool) {
 
 fn draw_favorites(frame: &mut Frame, app: &App, area: Rect) {
     match app.favorites_pane {
+        FavoritePane::Tracks => draw_favorite_tracks(frame, app, area),
         FavoritePane::Albums => {
             draw_album_listing(
                 frame,
@@ -1614,11 +1630,54 @@ fn draw_favorites(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
+/// The starred page's third list: tracks, in the same rows every other track
+/// list draws.
+fn draw_favorite_tracks(frame: &mut Frame, app: &App, area: Rect) {
+    if app.favorite_tracks.is_empty() {
+        frame.render_widget(Paragraph::new(empty_favorites(app.favorites_pane)), area);
+        return;
+    }
+    let rows = usize::from(area.height);
+    let offset = app
+        .favorite_track_scroll
+        .min(app.favorite_tracks.len().saturating_sub(rows.max(1)));
+    for slot in 0..rows {
+        let index = offset + slot;
+        let Some(song) = app.favorite_tracks.get(index) else {
+            break;
+        };
+        let selected = index == app.favorite_track_selected;
+        let artist = song.artist.clone().unwrap_or_default();
+        let row = Rect {
+            x: area.x,
+            y: area.y + slot as u16,
+            width: area.width,
+            height: 1,
+        };
+        if selected {
+            paint_bar(frame, row);
+        }
+        frame.render_widget(
+            // No star: this page collects stars, so every row would wear one.
+            Paragraph::new(track_line(
+                index + 1,
+                song,
+                &artist,
+                selected,
+                area.width,
+                false,
+            )),
+            row,
+        );
+    }
+}
+
 /// What an empty starred list says: the key that would fill it.
 fn empty_favorites(pane: FavoritePane) -> &'static str {
     match pane {
         FavoritePane::Albums => "Nothing starred yet. Press * on an album to keep it here.",
         FavoritePane::Artists => "No starred artists. Press * on an artist to keep it here.",
+        FavoritePane::Tracks => "No starred tracks. Press * on a track to keep it here.",
     }
 }
 
@@ -1795,7 +1854,14 @@ fn draw_album_detail(frame: &mut Frame, app: &App, area: Rect) {
             paint_bar(frame, row);
         }
         frame.render_widget(
-            Paragraph::new(track_line(index + 1, song, &artist, selected, body.width)),
+            Paragraph::new(track_line(
+                index + 1,
+                song,
+                &artist,
+                selected,
+                body.width,
+                song.starred.is_some(),
+            )),
             row,
         );
     }
@@ -1968,7 +2034,14 @@ fn draw_playlist_detail(frame: &mut Frame, app: &App, area: Rect) {
             paint_bar(frame, row);
         }
         frame.render_widget(
-            Paragraph::new(track_line(index + 1, song, &artist, selected, area.width)),
+            Paragraph::new(track_line(
+                index + 1,
+                song,
+                &artist,
+                selected,
+                area.width,
+                song.starred.is_some(),
+            )),
             row,
         );
     }
@@ -1984,23 +2057,42 @@ fn track_line<'a>(
     artist: &str,
     selected: bool,
     width: u16,
+    starred: bool,
 ) -> Line<'a> {
     let duration = song
         .duration
         .map(format_duration)
         .unwrap_or_else(|| "--:--".to_string());
     let tail = format!("{artist}  {duration}").trim().to_string();
+    // The star sits between the number and the title, so the numbers stay a
+    // straight column; what it costs comes out of the title's budget.
+    let star = if starred {
+        STAR_MARK.chars().count()
+    } else {
+        0
+    };
     let title_width = usize::from(width)
-        .saturating_sub(tail.chars().count() + 8)
+        .saturating_sub(tail.chars().count() + 8 + star)
         .max(8);
-    Line::from(vec![
-        Span::styled(format!("{number:>3}. "), cursor_quiet(selected)),
-        Span::styled(
-            truncate_chars(&song.title, title_width),
-            cursor_title(selected),
-        ),
-        Span::styled(format!("  {tail}"), cursor_quiet(selected)),
-    ])
+    // A starred track is bold, the way a starred album's title is.
+    let weight = if selected || !starred {
+        cursor_title(selected)
+    } else {
+        title_style()
+    };
+    let mut spans = vec![Span::styled(
+        format!("{number:>3}. "),
+        cursor_quiet(selected),
+    )];
+    if starred {
+        spans.push(Span::styled(STAR_MARK, cursor_quiet(selected)));
+    }
+    spans.push(Span::styled(
+        truncate_chars(&song.title, title_width),
+        weight,
+    ));
+    spans.push(Span::styled(format!("  {tail}"), cursor_quiet(selected)));
+    Line::from(spans)
 }
 
 fn draw_queue(frame: &mut Frame, app: &App, area: Rect) {
@@ -3441,6 +3533,83 @@ mod tests {
     }
 
     #[test]
+    fn the_starred_tracks_pane_lists_tracks_and_repeats_no_star() {
+        let mut app = test_app(ArtProtocol::Symbols);
+        let mut first = undertone_song("s-1", "Rubik", "Distrion");
+        first.starred = Some("now".into());
+        app.favorite_tracks = vec![first];
+        app.view = View::Favorites;
+        app.favorites_pane = FavoritePane::Tracks;
+
+        let text = rendered_text(&app, 96, 24);
+
+        assert!(text.contains("Rubik"), "{text}");
+        assert!(
+            text.contains("albums · artists · tracks"),
+            "the header names all three: {text}"
+        );
+        let row = text
+            .lines()
+            .find(|line| line.contains("Rubik"))
+            .expect("the track's row");
+        assert!(
+            !row.contains('\u{2605}'),
+            "every row here is starred; the mark would say nothing: {row}"
+        );
+    }
+
+    #[test]
+    fn a_starred_track_fits_a_narrow_row() {
+        // The star eats into the title's budget. On a narrow terminal that
+        // budget is small; it must shrink or truncate, never underflow.
+        let mut app = test_app(ArtProtocol::Symbols);
+        let mut detail = album_with_cover("al-1");
+        detail.song = vec![undertone_song("s-1", "A rather long track title", "A")];
+        detail.song[0].starred = Some("now".into());
+        app.detail = Some(detail);
+        app.view = View::AlbumDetail;
+
+        let text = rendered_text(&app, 20, 24);
+
+        let row = text
+            .lines()
+            .find(|line| line.contains('\u{2605}'))
+            .expect("a star");
+        assert!(
+            row.chars().count() <= 20,
+            "the row stays inside the terminal: {row}"
+        );
+    }
+
+    #[test]
+    fn a_track_the_server_stars_is_marked_on_the_album_page() {
+        let mut app = test_app(ArtProtocol::Symbols);
+        let mut detail = album_with_cover("al-1");
+        detail.song = vec![
+            undertone_song("s-1", "Plain", "A"),
+            undertone_song("s-2", "Kept", "A"),
+        ];
+        detail.song[1].starred = Some("now".into());
+        app.detail = Some(detail);
+        app.view = View::AlbumDetail;
+
+        let text = rendered_text(&app, 96, 24);
+
+        let kept = text
+            .lines()
+            .find(|line| line.contains("Kept"))
+            .expect("row");
+        let plain = text
+            .lines()
+            .find(|line| line.contains("Plain"))
+            .expect("row");
+        assert!(kept.contains('\u{2605}'), "{kept}");
+        assert!(!plain.contains('\u{2605}'), "{plain}");
+        // Between the number and the title, so the numbers stay a straight column.
+        assert!(kept.contains("2. \u{2605}"), "{kept}");
+    }
+
+    #[test]
     fn a_starred_album_is_marked_in_every_list() {
         let mut app = test_app(ArtProtocol::Symbols);
         let mut starred = album_with_cover("a");
@@ -4053,6 +4222,16 @@ mod tests {
 
         let text = rendered_text(&app, 100, 24);
         assert!(text.contains("★ Aphex Twin"), "{text}");
+    }
+
+    fn undertone_song(id: &str, title: &str, artist: &str) -> crate::subsonic::Song {
+        crate::subsonic::Song {
+            id: id.to_string(),
+            title: title.to_string(),
+            artist: Some(artist.to_string()),
+            duration: Some(180),
+            ..Default::default()
+        }
     }
 
     fn undertone_artist(id: &str, name: &str, albums: u32) -> crate::subsonic::Artist {
