@@ -88,7 +88,8 @@ s / r      shuffle / repeat    +/-     volume      m  mute
 a / A      queue after now / at the end   z  save / unsave album
 x / C      queue: remove one / clear all
 J / K      queue: move down / move up
-*          star / unstar album
+*          star / unstar the row
+Z          star the album or artist the page is about
 o / i      album / artist of a queue or search row
 i          artist of the open album
 Tab        switch pane (artist)  t     albums / songs (artist)

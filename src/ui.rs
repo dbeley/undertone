@@ -1911,7 +1911,11 @@ fn draw_search(frame: &mut Frame, app: &App, area: Rect) {
             ),
             crate::app::SearchHit::Song(song) => (
                 "song",
-                song.title.clone(),
+                format!(
+                    "{}{}",
+                    mark_prefix(song.starred.is_some(), false),
+                    song.title
+                ),
                 song.artist.clone().unwrap_or_default(),
             ),
         };
@@ -2227,13 +2231,15 @@ fn draw_help(frame: &mut Frame, area: Rect) {
         HelpRow::Key("Ctrl-d / u", "half page"),
         HelpRow::Key("g / G", "first / last"),
         HelpRow::Key("w", "list / wall"),
-        HelpRow::Key("*", "star / unstar"),
+        HelpRow::Key("*", "star / unstar row"),
+        HelpRow::Key("Z", "star album/artist"),
         HelpRow::Key("a / A", "queue: next / end"),
         HelpRow::Key("S / R", "sort / reload"),
         HelpRow::Blank,
         // Listen later: how an album gets there and where the list lives.
-        HelpRow::Key("z", "keep for later"),
-        HelpRow::Key("4", "listen later page"),
+        // `z` and `4` are one idea: where an album is kept, and where the
+        // kept ones live. Sharing a cell buys the row `Z` now needs.
+        HelpRow::Key("z / 4", "keep / later page"),
         HelpRow::Key("x", "queue: remove"),
         HelpRow::Key("C", "queue: clear all"),
         HelpRow::Key("J / K", "queue: move"),
@@ -2582,15 +2588,15 @@ fn draw_bar_queue(frame: &mut Frame, app: &App, area: Rect) {
 fn key_hints(view: View) -> &'static str {
     match view {
         View::Albums => "S sort · w layout · a next · A end · * star",
-        View::AlbumDetail => "Enter play · a next · A end · i artist · * star · h back",
+        View::AlbumDetail => "Enter play · a next · A end · i artist · * track · Z album · h back",
         View::Artists => "S sort · w layout · Enter open · * star · h back",
-        View::ArtistDetail => "Tab pane · t songs · a next · A end · * star · h back",
+        View::ArtistDetail => "Tab pane · t songs · a next · A end · * row · Z artist · h back",
         View::Favorites => "Tab pane · w layout · a next · A end · * unstar",
         View::ListenLater => "w layout · z remove · a next · A end",
         View::Playlists => "Enter open · h back",
-        View::Search => "/ edit · Enter open/play · o/i album/artist · a/A queue",
-        View::PlaylistDetail => "Enter play · a next · A end · h back",
-        View::Queue => "Enter play · x delete · C clear · J/K move · o/i album/artist",
+        View::Search => "/ edit · Enter open/play · * star · o/i album/artist · a/A queue",
+        View::PlaylistDetail => "Enter play · * star · a next · A end · h back",
+        View::Queue => "Enter play · * star · x delete · C clear · J/K move · o/i album/artist",
         View::Help => "",
     }
 }
@@ -3403,7 +3409,9 @@ mod tests {
             View::Queue,
         ] {
             assert!(
-                !key_hints(view).contains("w "),
+                // "w layout" is the whole offer, and a page that has no wall
+                // never writes it. Matching bare "w " caught the word "row".
+                !key_hints(view).contains("w layout"),
                 "{view:?} has no wall, so `w` does nothing there: {}",
                 key_hints(view)
             );
@@ -3411,15 +3419,43 @@ mod tests {
     }
 
     #[test]
+    fn the_help_sheet_names_both_star_keys() {
+        let mut app = test_app(ArtProtocol::Symbols);
+        app.view = View::Help;
+
+        let text = rendered_text(&app, 100, 30);
+
+        assert!(text.contains("star / unstar row"), "{text}");
+        assert!(text.contains("star album/artist"), "{text}");
+        assert!(
+            text.contains("keep / later page"),
+            "z and 4 still say what they do: {text}"
+        );
+    }
+
+    #[test]
+    fn the_bar_names_the_star_key_that_differs_on_this_page() {
+        assert!(key_hints(View::AlbumDetail).contains("* track"));
+        assert!(key_hints(View::AlbumDetail).contains("Z album"));
+        assert!(key_hints(View::ArtistDetail).contains("Z artist"));
+        for view in [View::Queue, View::PlaylistDetail, View::Search] {
+            assert!(key_hints(view).contains("* star"), "{view:?}");
+        }
+    }
+
+    #[test]
     fn the_star_key_is_advertised_wherever_it_can_act() {
-        // `*` stars an album on every album list and an artist on both artist
-        // views. A key that works but is never mentioned is a key nobody finds.
+        // `*` stars the row on every view that has a starrable one. A key that
+        // works but is never mentioned is a key nobody finds.
         for view in [
             View::Albums,
             View::AlbumDetail,
             View::Artists,
             View::ArtistDetail,
             View::Favorites,
+            View::Queue,
+            View::PlaylistDetail,
+            View::Search,
         ] {
             assert!(
                 key_hints(view).contains('*'),
@@ -3470,15 +3506,15 @@ mod tests {
             "play / pause",
             "next / previous",
             "half page",
-            "star / unstar",
+            "star / unstar row",
             "first / last",
         ] {
             assert!(text.contains(meaning), "{meaning} is documented: {text}");
         }
-        // Listen later is a page and a key of its own, so both are named: `4`
-        // opens the list and `z` is how an album gets into it.
-        assert!(text.contains("keep for later"), "{text}");
-        assert!(text.contains("listen later page"), "{text}");
+        // Listen later is a page and a key of its own, so both are named on
+        // the one row they share: `4` opens the list and `z` is how an album
+        // gets into it.
+        assert!(text.contains("keep / later page"), "{text}");
         assert!(text.contains("queue: remove"), "{text}");
         assert!(text.contains("queue: move"), "{text}");
         // The headings are gone, so no key is filed under one that lies about
@@ -3607,6 +3643,23 @@ mod tests {
         assert!(!plain.contains('\u{2605}'), "{plain}");
         // Between the number and the title, so the numbers stay a straight column.
         assert!(kept.contains("2. \u{2605}"), "{kept}");
+    }
+
+    #[test]
+    fn a_starred_track_is_marked_in_search() {
+        let mut app = test_app(ArtProtocol::Symbols);
+        let mut hit = undertone_song("s-1", "Kept", "A");
+        hit.starred = Some("now".into());
+        app.search.hits = vec![crate::app::SearchHit::Song(hit)];
+        app.view = View::Search;
+
+        let text = rendered_text(&app, 96, 24);
+
+        let row = text
+            .lines()
+            .find(|line| line.contains("Kept"))
+            .expect("row");
+        assert!(row.contains('\u{2605}'), "{row}");
     }
 
     #[test]
