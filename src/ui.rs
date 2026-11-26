@@ -2159,10 +2159,11 @@ fn draw_queue(frame: &mut Frame, app: &App, area: Rect) {
             Style::default()
         };
         let artist = item.artist.clone().unwrap_or_default();
-        let mut spans = vec![
-            Span::styled(marker, marker_style),
-            Span::styled(item.title.clone(), title),
-        ];
+        let mut spans = vec![Span::styled(marker, marker_style)];
+        if item.starred.is_some() {
+            spans.push(Span::styled(STAR_MARK, cursor_quiet(is_selected)));
+        }
+        spans.push(Span::styled(item.title.clone(), title));
         // The artist is a second, quieter fact about the row: two spaces
         // apart, no punctuation between them.
         if !artist.is_empty() {
@@ -3646,6 +3647,28 @@ mod tests {
     }
 
     #[test]
+    fn a_starred_track_is_marked_in_the_queue() {
+        let mut app = test_app(ArtProtocol::Symbols);
+        let mut kept = track_item("s-1", "Kept");
+        kept.starred = Some("now".into());
+        app.queue.replace(vec![kept, track_item("s-2", "Plain")]);
+        app.view = View::Queue;
+
+        let text = rendered_text(&app, 96, 24);
+
+        let kept_row = text
+            .lines()
+            .find(|line| line.contains("Kept"))
+            .expect("row");
+        let plain_row = text
+            .lines()
+            .find(|line| line.contains("Plain"))
+            .expect("row");
+        assert!(kept_row.contains('\u{2605}'), "{kept_row}");
+        assert!(!plain_row.contains('\u{2605}'), "{plain_row}");
+    }
+
+    #[test]
     fn a_starred_track_is_marked_in_search() {
         let mut app = test_app(ArtProtocol::Symbols);
         let mut hit = undertone_song("s-1", "Kept", "A");
@@ -4275,6 +4298,14 @@ mod tests {
 
         let text = rendered_text(&app, 100, 24);
         assert!(text.contains("★ Aphex Twin"), "{text}");
+    }
+
+    fn track_item(id: &str, title: &str) -> crate::queue::QueueItem {
+        crate::queue::QueueItem {
+            id: id.to_string(),
+            title: title.to_string(),
+            ..Default::default()
+        }
     }
 
     fn undertone_song(id: &str, title: &str, artist: &str) -> crate::subsonic::Song {

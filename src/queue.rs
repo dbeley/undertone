@@ -53,6 +53,10 @@ pub struct QueueItem {
     pub suffix: Option<String>,
     /// Source bitrate in kbit/s, straight from the server's tag scan.
     pub bit_rate: Option<u32>,
+    /// The star, as the server reported it, so a queue row can wear the mark.
+    /// Defaulted because a session saved before this field loads without it.
+    #[serde(default)]
+    pub starred: Option<String>,
 }
 
 impl QueueItem {
@@ -142,6 +146,19 @@ impl Queue {
     }
 
     /// Canonical (unshuffled) items.
+    /// Mark a queued track starred or not, keeping its place in the queue.
+    /// Returns whether the track was found.
+    pub fn set_starred(&mut self, id: &str, starred: Option<String>) -> bool {
+        let mut found = false;
+        for item in &mut self.items {
+            if item.id == id {
+                item.starred = starred.clone();
+                found = true;
+            }
+        }
+        found
+    }
+
     pub fn items(&self) -> &[QueueItem] {
         &self.items
     }
@@ -416,6 +433,29 @@ mod tests {
             (0..queue.items.len()).collect::<Vec<_>>(),
             "order must be a permutation of item indices"
         );
+    }
+
+    #[test]
+    fn a_queue_item_saved_before_the_star_field_still_loads() {
+        // A session file written by the build before this one: no "starred"
+        // key at all. Every other key is present, as a real file has it.
+        let json = r#"{"id":"a","title":"track a","artist":null,"album":null,
+                       "album_id":null,"artist_id":null,"cover_art":null,
+                       "duration":null,"suffix":null,"bit_rate":null}"#;
+        let item: QueueItem = serde_json::from_str(json).expect("an old row loads");
+        assert_eq!(item.starred, None);
+    }
+
+    #[test]
+    fn a_star_survives_a_round_trip_and_keeps_its_place() {
+        let mut queue = queue_of(&["a", "b", "c"]);
+        assert!(queue.set_starred("b", Some("now".into())));
+        assert!(!queue.set_starred("nope", Some("now".into())), "not queued");
+
+        let json = serde_json::to_string(&queue.items()[1]).expect("serialises");
+        let back: QueueItem = serde_json::from_str(&json).expect("parses");
+        assert_eq!(back.starred.as_deref(), Some("now"));
+        assert_eq!(queue.items()[1].id, "b", "the star does not reorder");
     }
 
     #[test]

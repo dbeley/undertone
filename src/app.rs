@@ -1694,10 +1694,15 @@ impl App {
         }
     }
 
-    /// The queued track under the cursor. The queue's rows are `QueueItem`s,
-    /// which carry their own star; Task 3 reads it.
+    /// The queued track under the cursor. A queue row is a `QueueItem`, not a
+    /// `Song`, so it carries its own copy of the star.
     fn queued_song_star_target(&self) -> Option<StarTarget> {
-        None
+        let items = self.queue.playback_items();
+        let item = items.get(self.queue_cursor())?;
+        Some(StarTarget::Song {
+            id: item.id.clone(),
+            starred: item.starred.is_some(),
+        })
     }
 
     /// Reflect a song's star in every list that holds a copy of it.
@@ -1721,6 +1726,8 @@ impl App {
             patch(&mut playlist.entry);
         }
         patch(&mut self.artist_songs);
+        // The queue holds copies too, in its own type.
+        self.queue.set_starred(song_id, stamp.clone());
         // Patched but never appended: the starred list is the server's, and it
         // is fetched again whenever the page is opened.
         patch(&mut self.favorite_tracks);
@@ -3472,6 +3479,7 @@ fn queue_item(song: &Song) -> QueueItem {
         duration: song.duration,
         suffix: song.suffix.clone(),
         bit_rate: song.bit_rate,
+        starred: song.starred.clone(),
     }
 }
 
@@ -5546,6 +5554,21 @@ mod tests {
         assert!(matches!(
             app.star_target(false),
             Some(StarTarget::Song { ref id, .. }) if id == "fa-1"
+        ));
+    }
+
+    #[test]
+    fn star_points_at_the_queued_track_under_the_cursor() {
+        let mut app = app();
+        let mut starred = track("a");
+        starred.starred = Some("now".into());
+        app.queue.replace(vec![starred, track("b")]);
+        app.view = View::Queue;
+        app.queue_pin = Some(1);
+
+        assert!(matches!(
+            app.star_target(false),
+            Some(StarTarget::Song { ref id, starred: false }) if id == "b"
         ));
     }
 
