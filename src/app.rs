@@ -1728,6 +1728,15 @@ impl App {
         patch(&mut self.artist_songs);
         // The queue holds copies too, in its own type.
         self.queue.set_starred(song_id, stamp.clone());
+        // Search results are not refetched on the way back, so the row the key
+        // was pressed on has to learn about the star here or not at all.
+        for hit in &mut self.search.hits {
+            if let SearchHit::Song(song) = hit {
+                if song.id == song_id {
+                    song.starred = stamp.clone();
+                }
+            }
+        }
         // Patched but never appended: the starred list is the server's, and it
         // is fetched again whenever the page is opened.
         patch(&mut self.favorite_tracks);
@@ -5570,6 +5579,21 @@ mod tests {
             app.star_target(false),
             Some(StarTarget::Song { ref id, starred: false }) if id == "b"
         ));
+    }
+
+    #[test]
+    fn starring_a_search_hit_marks_the_row_you_pressed_it_on() {
+        // The result list is not refetched on the way back, so the row is the
+        // only feedback the key has.
+        let mut app = app();
+        app.search.hits = vec![crate::app::SearchHit::Song(song("se-1"))];
+
+        app.apply_song_star("se-1", true);
+
+        match &app.search.hits[0] {
+            crate::app::SearchHit::Song(song) => assert!(song.starred.is_some()),
+            other => panic!("still a song row: {other:?}"),
+        }
     }
 
     #[test]
