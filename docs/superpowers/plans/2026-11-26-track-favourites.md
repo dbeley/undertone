@@ -4,7 +4,7 @@
 
 **Goal:** Let `*` star a track, show the ★ on the track's row, and give starred tracks a third pane on the Starred page.
 
-**Architecture:** `FavoritePane` gains a `Tracks` variant with its own cursor and scroll, `StarTarget` gains a `Song` variant, and `track_line` learns to draw a star before the title. The server side already exists: `getStarred2` returns `Starred.song`, which `open_favorites` currently discards.
+**Architecture:** `FavoritePane` gains a `Tracks` variant with its own cursor and scroll, `StarTarget` gains a `Song` variant, and `track_line` learns to draw a star before the title. `*` stars the row under the cursor; `Z` stars the album or artist the page is about. The server side already exists: `getStarred2` returns `Starred.song`, which `open_favorites` currently discards.
 
 **Tech Stack:** Rust, ratatui, serde, Subsonic API. Tests are `cargo test`; UI is asserted against a rendered buffer, never a terminal.
 
@@ -20,6 +20,8 @@
 - Track rows are one line, and the number column is the reader's ruler: the star goes between the number and the title, never before the number.
 - Any field added to `QueueItem` (src/queue.rs:39) is persisted in the session file and must carry `#[serde(default)]`. `session::VERSION` stays 1.
 - `FavoritePane` is matched exhaustively in ~a dozen places across `src/app.rs` and `src/ui.rs`. Adding a variant will not compile until every arm is answered; that compiler output is the checklist.
+- Two star keys, one rule each: `*` is the row under the cursor, `Z` is the album or artist the page is about. Each falls back to the other, so neither is ever dead where the other is live.
+- The help sheet is 16 rows and 16 is all that fits the body at 80×24. A 17th row is silently clipped, and a `HELP_DESC_W` (18) description runs into the popup's right border.
 
 ## Review Focus
 
@@ -28,6 +30,7 @@
 - A track in `favorite_tracks` and the same track in `detail.song` are separate copies. Starring one must reach the other by id, or the two disagree.
 - A session file written before this change: queue items have no `starred` key at all and must still load.
 - A starred track on a narrow terminal (under 20 columns): the ★ prefix eats into the title budget, which must not underflow or panic.
+- `Z` on a page with no subject of its own — the albums list, say. It must do what `*` does rather than answer "nothing here to star", or the key is dead exactly where the other is live.
 
 ---
 
@@ -292,6 +295,29 @@ fn a_starred_track_fits_a_narrow_row() {
 }
 ```
 
+And the mark itself, which the server already reports:
+
+```rust
+#[test]
+fn a_track_the_server_stars_is_marked_on_the_album_page() {
+    let mut app = test_app(ArtProtocol::Symbols);
+    let mut detail = album_with_cover("al-1");
+    detail.song = vec![undertone_song("s-1", "Plain", "A"), undertone_song("s-2", "Kept", "A")];
+    detail.song[1].starred = Some("now".into());
+    app.detail = Some(detail);
+    app.view = View::AlbumDetail;
+
+    let text = rendered_text(&app, 96, 24);
+
+    let kept = text.lines().find(|line| line.contains("Kept")).expect("row");
+    let plain = text.lines().find(|line| line.contains("Plain")).expect("row");
+    assert!(kept.contains('★'), "{kept}");
+    assert!(!plain.contains('★'), "{plain}");
+    // Between the number and the title, so the numbers stay a straight column.
+    assert!(kept.contains("2. ★"), "{kept}");
+}
+```
+
 - [ ] **Step 14: Run it to verify it fails**
 
 Run: `cargo test --lib ui::tests::the_starred_tracks_pane_lists_tracks_and_repeats_no_star`
@@ -396,42 +422,88 @@ git commit -m "feat(starred): a third pane for starred tracks"
 
 ---
 
-### Task 2: Starring a track where you browse it
+### Task 2: The two star keys
 
 **Files:**
-- Modify: `src/app.rs` — `StarTarget` (533-537), `toggle_star` (1461-1495), `star_target` (1497-1523), `apply_star` (1530-1565), new `apply_song_star`
-- Modify: `src/ui.rs` — `draw_search` song rows (1827-1840)
+- Modify: `src/app.rs` — `StarTarget` (533-537), `toggle_star` (1461-1495), `star_target` (1497-1523), the star appliers (1530-1595), key map (`KeyCode::Char('*')`, 2506), test helper `star_points_at_the_row_the_cursor_is_on` (5114)
+- Modify: `src/ui.rs` — `draw_search` song rows (1827-1840), the help sheet (`HelpRow` rows 2130-2160), `key_hints` (2490-2502), the help test at 3381-3389, `the_star_key_is_advertised_wherever_it_can_act` (3322-3338)
 - Modify: `README.md` — the `*` line under Keyboard Shortcuts
 - Test: `src/app.rs`, `src/ui.rs`
 
 **Interfaces:**
 - Consumes: `FavoritePane::Tracks`, `App.favorite_tracks`, `track_line(..., starred)` from Task 1.
-- Produces: `StarTarget::Song { id: String, starred: bool }`, `App::apply_song_star(&mut self, song_id: &str, starred: bool)`.
+- Produces:
+  - `StarTarget::Song { id: String, starred: bool }`.
+  - `App::star_target(&self, page_subject: bool) -> Option<StarTarget>` — the old zero-argument form becomes one call away; every test that calls it passes `false`.
+  - `App::row_star_target(&self) -> Option<StarTarget>`, `App::page_star_target(&self) -> Option<StarTarget>`.
+  - `App::toggle_star(&mut self)` (the `*` key) and `App::toggle_page_star(&mut self)` (the `Z` key).
+  - `App::apply_song_star(&mut self, song_id: &str, starred: bool)`.
 
-- [ ] **Step 1: Write the failing test for the target**
+- [ ] **Step 1: Write the failing test for the two keys**
 
-Extend `star_points_at_the_row_the_cursor_is_on` (5114) with the song cases, or add:
+In `src/app.rs`, `mod tests`. Extend the existing `star_points_at_the_row_the_cursor_is_on` (5114) by changing its `app.star_target()` calls to `app.star_target(false)` — they assert the row rule and stay valid — and add:
 
 ```rust
 #[test]
-fn star_points_at_the_track_under_the_cursor() {
+fn star_takes_the_row_and_capital_z_takes_the_page() {
     let mut app = app();
+
+    // The album page: the row is a track, the page is the album.
     app.detail = Some(album("al-1", 2));
     app.detail_selected = 1;
     app.view = View::AlbumDetail;
     assert!(matches!(
-        app.star_target(),
+        app.star_target(false),
         Some(StarTarget::Song { ref id, starred: false }) if id == "al-1-1"
     ));
+    assert!(matches!(
+        app.star_target(true),
+        Some(StarTarget::Album { ref id, .. }) if id == "al-1"
+    ));
 
-    app.artist_left = ArtistLeft::Songs;
+    // The artist page's top songs: the row is a track, the page is the artist.
     app.artist_pane = ArtistPane::Albums;
+    app.artist_left = ArtistLeft::Songs;
     app.artist_songs = vec![song("top-1")];
+    app.artist_detail = Some(crate::subsonic::ArtistDetail {
+        id: "ar-1".into(),
+        name: "Aphex Twin".into(),
+        ..Default::default()
+    });
     app.view = View::ArtistDetail;
     assert!(matches!(
-        app.star_target(),
+        app.star_target(false),
         Some(StarTarget::Song { ref id, .. }) if id == "top-1"
     ));
+    assert!(matches!(
+        app.star_target(true),
+        Some(StarTarget::Artist { ref id, .. }) if id == "ar-1"
+    ));
+
+    // The biography pane has no row, so `*` falls back to the page's artist.
+    app.artist_pane = ArtistPane::Biography;
+    assert!(matches!(
+        app.star_target(false),
+        Some(StarTarget::Artist { ref id, .. }) if id == "ar-1"
+    ));
+
+    // A page with no subject of its own answers `Z` with the row, so the key
+    // is never dead where `*` works.
+    app.artists = vec![an_artist("ar-2", "Autechre")];
+    app.view = View::Artists;
+    assert!(matches!(
+        app.star_target(true),
+        Some(StarTarget::Artist { ref id, .. }) if id == "ar-2"
+    ));
+}
+```
+
+Add the remaining rows to the same test, or a second one alongside it:
+
+```rust
+#[test]
+fn star_takes_the_row_on_the_track_lists() {
+    let mut app = app();
 
     app.playlist_detail = Some(crate::subsonic::Playlist {
         entry: vec![song("pl-1")],
@@ -439,89 +511,222 @@ fn star_points_at_the_track_under_the_cursor() {
     });
     app.view = View::PlaylistDetail;
     assert!(matches!(
-        app.star_target(),
+        app.star_target(false),
         Some(StarTarget::Song { ref id, .. }) if id == "pl-1"
     ));
 
-    app.search.hits = vec![crate::app::SearchHit::Song(song("se-1"))];
+    app.search.hits = vec![
+        crate::app::SearchHit::Song(song("se-1")),
+        crate::app::SearchHit::Album(album("se-al", 1)),
+    ];
     app.view = View::Search;
     assert!(matches!(
-        app.star_target(),
+        app.star_target(false),
         Some(StarTarget::Song { ref id, .. }) if id == "se-1"
     ));
+    app.search.selected = 1;
+    assert!(
+        matches!(
+            app.star_target(false),
+            Some(StarTarget::Album { ref id, .. }) if id == "se-al"
+        ),
+        "an album row stars the album"
+    );
 
     app.favorite_tracks = vec![song("fa-1")];
     app.favorites_pane = FavoritePane::Tracks;
     app.view = View::Favorites;
     assert!(matches!(
-        app.star_target(),
+        app.star_target(false),
         Some(StarTarget::Song { ref id, .. }) if id == "fa-1"
     ));
 }
 ```
 
-`Playlist` (src/subsonic/types.rs:195) derives `Default` and its tracks are `entry: Vec<Song>`, so `..Default::default()` fills the rest.
+- [ ] **Step 2: Run them to verify they fail**
 
-- [ ] **Step 2: Run it to verify it fails**
+Run: `cargo test --lib app::tests::star_takes`
+Expected: FAIL — `this function takes 0 arguments but 1 argument was supplied`, and `no variant named 'Song' found for enum 'StarTarget'`.
 
-Run: `cargo test --lib app::tests::star_points_at_the_track_under_the_cursor`
-Expected: FAIL — `no variant or associated item named 'Song' found for enum 'StarTarget'`.
-
-- [ ] **Step 3: Add the target and route it**
+- [ ] **Step 3: Add the target and split the resolution**
 
 Add `Song { id: String, starred: bool }` to `StarTarget` (533), with a line on why it is not the same shape as the album arm: a song lives in five lists that each hold their own copy.
 
-In `toggle_star`, the `(id, starred)` destructure (1470) gains the new arm in both places it matches, and dispatch adds `StarTarget::Song { .. } => self.apply_song_star(&id, !starred)`.
-
-In `star_target`, resolve a song before falling back to `album_under_cursor`, using the cursor each view already keeps:
+Rename the current `star_target` body to `row_star_target` and answer the row cases. The album and artist arms it already has stay; replace the `View::ArtistDetail` arm, which ignores the pane today, with one that reads the pane, and add the rest:
 
 ```rust
+fn row_star_target(&self) -> Option<StarTarget> {
+    match self.view {
+        View::Artists => self.artist_row_target(),
+        View::ArtistDetail => match self.artist_pane {
+            ArtistPane::Albums => match self.artist_left {
+                ArtistLeft::Songs => self.song_star_target(),
+                ArtistLeft::Albums => self.album_star_target(),
+            },
+            ArtistPane::Similar => self.artist_row_target(),
+            // No row to speak of, so the page has the last word.
+            ArtistPane::Biography => None,
+        },
+        View::Favorites => match self.favorites_pane {
+            FavoritePane::Albums => self.album_star_target(),
+            FavoritePane::Artists => self.artist_row_target(),
+            FavoritePane::Tracks => self.song_star_target(),
+        },
+        View::PlaylistDetail => self.song_star_target(),
+        View::Queue => self.queued_song_star_target(),
+        View::AlbumDetail => self.song_star_target(),
+        View::Search => match self.search.hits.get(self.search.selected) {
+            Some(crate::app::SearchHit::Song(song)) => song_target(song),
+            Some(crate::app::SearchHit::Album(_)) => self.album_star_target(),
+            Some(crate::app::SearchHit::Artist(_)) => self.artist_row_target(),
+            None => None,
+        },
+        // Every other view is a list of albums.
+        _ => self.album_star_target(),
+    }
+}
+```
+
+Order matters in that match: `View::AlbumDetail` must be named, or it falls into the `_` arm and `*` stars the album again — the exact bug this task exists to fix.
+
+The three helpers it names are small and each is reused by two arms:
+
+```rust
+fn album_star_target(&self) -> Option<StarTarget> {
+    self.album_under_cursor()
+        .map(|(album, starred)| StarTarget::Album { id: album.id, starred })
+}
+
+fn artist_row_target(&self) -> Option<StarTarget> {
+    let artist = match self.view {
+        View::Artists => self.artists.get(self.artist_selected)?,
+        View::Favorites => self.favorite_artists.get(self.favorite_artist_selected)?,
+        View::ArtistDetail => self
+            .artist_info
+            .as_ref()?
+            .similar_artist
+            .get(self.artist_similar_selected)?,
+        View::Search => match self.search.hits.get(self.search.selected)? {
+            crate::app::SearchHit::Artist(artist) => artist,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(StarTarget::Artist {
+        id: artist.id.clone(),
+        starred: artist.starred.is_some(),
+    })
+}
+
+fn song_star_target(&self) -> Option<StarTarget> {
+    song_target(&self.song_under_cursor()?)
+}
+
 fn song_under_cursor(&self) -> Option<Song> {
     match self.view {
         View::AlbumDetail => self.detail.as_ref()?.song.get(self.detail_selected).cloned(),
-        View::ArtistDetail
-            if self.artist_pane == ArtistPane::Albums
-                && self.artist_left == ArtistLeft::Songs =>
-        {
-            self.artist_songs.get(self.artist_song_selected).cloned()
-        }
+        View::ArtistDetail => self.artist_songs.get(self.artist_song_selected).cloned(),
         View::PlaylistDetail => self
             .playlist_detail
             .as_ref()?
             .entry
             .get(self.playlist_selected)
             .cloned(),
-        View::Search => match self.search.hits.get(self.search.selected) {
-            Some(crate::app::SearchHit::Song(song)) => Some(song.clone()),
-            _ => None,
-        },
-        View::Favorites if self.favorites_pane == FavoritePane::Tracks => self
+        View::Favorites => self
             .favorite_tracks
             .get(self.favorite_track_selected)
             .cloned(),
+        View::Search => match self.search.hits.get(self.search.selected)? {
+            crate::app::SearchHit::Song(song) => Some(song.clone()),
+            _ => None,
+        },
         _ => None,
     }
 }
 ```
 
-and in `star_target`, before the `_` arm:
+with a free function beside `StarTarget`:
 
 ```rust
-_ if self.song_under_cursor().is_some() => {
-    let song = self.song_under_cursor()?;
+fn song_target(song: &Song) -> Option<StarTarget> {
     Some(StarTarget::Song {
-        id: song.id,
+        id: song.id.clone(),
         starred: song.starred.is_some(),
     })
 }
 ```
 
-Note that this must come *before* the `_` arm that reads `album_under_cursor`, or the album page will star its album instead of its track.
+`queued_song_star_target` reads the queue's cursor and is filled in by Task 3; for now return `None`:
 
-- [ ] **Step 4: Run it to verify it passes**
+```rust
+fn queued_song_star_target(&self) -> Option<StarTarget> {
+    None
+}
+```
 
-Run: `cargo test --lib app::tests::star_points_at_the_track_under_the_cursor`
-Expected: PASS.
+`album_under_cursor`'s `View::Favorites` arm still returns `None` for the tracks pane from Task 1, and its `AlbumDetail` arm still returns the open album — which is exactly what `page_star_target` wants, so leave both.
+
+Then the page side and the two entry points:
+
+```rust
+/// The album or artist the open page is about, when it has one.
+fn page_star_target(&self) -> Option<StarTarget> {
+    match self.view {
+        View::AlbumDetail => self.album_star_target(),
+        View::ArtistDetail => {
+            let detail = self.artist_detail.as_ref()?;
+            Some(StarTarget::Artist {
+                id: detail.id.clone(),
+                starred: detail.starred.is_some(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// What a star key would act on. `page_subject` asks for the album or artist
+/// the page is about (`Z`) instead of the row under the cursor (`*`); each
+/// falls back to the other, so neither key is dead where its twin is live.
+fn star_target(&self, page_subject: bool) -> Option<StarTarget> {
+    if page_subject {
+        if let Some(target) = self.page_star_target() {
+            return Some(target);
+        }
+    }
+    self.row_star_target()
+        .or_else(|| self.page_star_target())
+}
+```
+
+In `toggle_star` (1461), `self.star_target()` becomes `self.star_target(false)`, the `(id, starred)` destructure gains `| StarTarget::Song { id, starred }`, and the dispatch gains `StarTarget::Song { .. } => self.apply_song_star(&id, !starred)`. Add the second entry point beside it:
+
+```rust
+/// `Z`: star the album or artist the page is about.
+pub fn toggle_page_star(&mut self) {
+    self.toggle_star_target(self.star_target(true));
+}
+```
+
+To avoid duplicating the request, split `toggle_star` into a thin wrapper and a shared body:
+
+```rust
+pub fn toggle_star(&mut self) {
+    self.toggle_star_target(self.star_target(false));
+}
+
+fn toggle_star_target(&mut self, target: Option<StarTarget>) { /* the old body */ }
+```
+
+and bind the key, next to `KeyCode::Char('*') => self.toggle_star()` (2506):
+
+```rust
+KeyCode::Char('Z') => self.toggle_page_star(),
+```
+
+- [ ] **Step 4: Run them to verify they pass**
+
+Run: `cargo test --lib app::tests::star_takes`
+Expected: PASS. Run `cargo test` — the existing star tests were updated in Step 1 and pass.
 
 - [ ] **Step 5: Write the failing test for patching every copy**
 
@@ -567,8 +772,8 @@ Modelled on `apply_star` (1530) and `apply_artist_star` (1567), beside them:
 
 ```rust
 /// The same for a track, which lives in more places than an album: the open
-/// album, a playlist, an artist's top songs, the queue (Task 3) and the
-/// starred list itself each hold their own copy.
+/// album, a playlist, an artist's top songs and the starred list itself each
+/// hold their own copy.
 fn apply_song_star(&mut self, song_id: &str, starred: bool) {
     let stamp = if starred { Some(String::from("now")) } else { None };
     let patch = |songs: &mut [Song]| {
@@ -594,38 +799,16 @@ fn apply_song_star(&mut self, song_id: &str, starred: bool) {
 }
 ```
 
-Search hits are not patched: the search list is a result of one query and is refetched, like `apply_star` treats it.
-
 - [ ] **Step 8: Run it to verify it passes**
 
 Run: `cargo test --lib app::tests::starring_a_track_marks_it_everywhere_it_appears`
 Expected: PASS.
 
-- [ ] **Step 9: Write the failing UI tests for the mark**
+- [ ] **Step 9: Write the failing UI tests**
+
+The album page's mark already landed in Task 1, because the server reports it. What is new here is the search row:
 
 ```rust
-#[test]
-fn a_starred_track_is_marked_on_the_album_page() {
-    let mut app = test_app(ArtProtocol::Symbols);
-    let mut detail = album_with_cover("al-1");
-    detail.song = vec![
-        undertone_song("s-1", "Plain", "A"),
-        undertone_song("s-2", "Kept", "A"),
-    ];
-    detail.song[1].starred = Some("now".into());
-    app.detail = Some(detail);
-    app.view = View::AlbumDetail;
-
-    let text = rendered_text(&app, 96, 24);
-
-    let kept = text.lines().find(|line| line.contains("Kept")).expect("row");
-    let plain = text.lines().find(|line| line.contains("Plain")).expect("row");
-    assert!(kept.contains('★'), "{kept}");
-    assert!(!plain.contains('★'), "{plain}");
-    // The star sits after the number, so the numbers stay a straight column.
-    assert!(kept.contains("2. ★"), "{kept}");
-}
-
 #[test]
 fn a_starred_track_is_marked_in_search() {
     let mut app = test_app(ArtProtocol::Symbols);
@@ -641,10 +824,10 @@ fn a_starred_track_is_marked_in_search() {
 }
 ```
 
-- [ ] **Step 10: Run them to verify they fail**
+- [ ] **Step 10: Run it to verify it fails**
 
-Run: `cargo test --lib ui::tests::a_starred_track`
-Expected: FAIL — no ★ on either row (the search test fails because search rows never draw marks).
+Run: `cargo test --lib ui::tests::a_starred_track_is_marked_in_search`
+Expected: FAIL — search rows draw no marks.
 
 - [ ] **Step 11: Draw the star in the search row**
 
@@ -658,26 +841,98 @@ crate::app::SearchHit::Song(song) => (
 ),
 ```
 
-- [ ] **Step 12: Run them to verify they pass**
+- [ ] **Step 12: Run it to verify it passes**
 
-Run: `cargo test --lib ui::tests::a_starred_track`
+Run: `cargo test --lib ui::tests::a_starred_track_is_marked_in_search`
 Expected: PASS.
 
-- [ ] **Step 13: Update the README**
+- [ ] **Step 13: Write the failing tests for the help panel and the hints**
 
-The Keyboard Shortcuts line `*  star / unstar album` becomes:
+The sheet is 16 rows and 16 are all that fit in the body at 80×24, so the new row has to come from somewhere: `z` and `4` are one idea and share a cell from now on.
+
+```rust
+#[test]
+fn the_help_sheet_names_both_star_keys() {
+    let mut app = test_app(ArtProtocol::Symbols);
+    app.view = View::Help;
+
+    let text = rendered_text(&app, 100, 30);
+
+    assert!(text.contains("star / unstar row"), "{text}");
+    assert!(text.contains("star album/artist"), "{text}");
+    assert!(
+        text.contains("keep / later page"),
+        "z and 4 still say what they do: {text}"
+    );
+}
+
+#[test]
+fn the_bar_names_the_star_key_that_differs_on_this_page() {
+    assert!(key_hints(View::AlbumDetail).contains("* track"));
+    assert!(key_hints(View::AlbumDetail).contains("Z album"));
+    assert!(key_hints(View::ArtistDetail).contains("Z artist"));
+    for view in [View::Queue, View::PlaylistDetail, View::Search] {
+        assert!(key_hints(view).contains("* star"), "{view:?}");
+    }
+}
+```
+
+- [ ] **Step 14: Run them to verify they fail**
+
+Run: `cargo test --lib ui::tests::the_help_sheet_names_both_star_keys ui::tests::the_bar_names_the_star_key_that_differs_on_this_page`
+Expected: FAIL — no `Z` row, and the album hint says `* star`.
+
+- [ ] **Step 15: Change the sheet and the hints**
+
+In `draw_help`'s right column (2130-2160), replace the `*` row and merge `z` with `4`:
+
+```rust
+HelpRow::Key("*", "star / unstar row"),
+HelpRow::Key("Z", "star album/artist"),
+```
+
+```rust
+HelpRow::Key("z / 4", "keep / later page"),
+```
+
+and delete the separate `HelpRow::Key("4", "listen later page")` row. Both strings fit `HELP_DESC_W` (18); a longer one pushes into the popup's right border.
+
+The help test at 3381-3389 asserts the old texts — update it to `star / unstar row` and `keep / later page`, and drop the `listen later page` assertion. That is a change of wording, not a weakened test: everything the sheet used to say is still asserted.
+
+In `key_hints` (2490):
+
+```rust
+View::AlbumDetail => "Enter play · a next · A end · i artist · * track · Z album · h back",
+View::ArtistDetail => "Tab pane · t songs · a next · A end · * row · Z artist · h back",
+View::Search => "/ edit · Enter open/play · * star · o/i album/artist · a/A queue",
+View::PlaylistDetail => "Enter play · * star · a next · A end · h back",
+View::Queue => "Enter play · * star · x delete · C clear · J/K move · o/i album/artist",
+```
+
+`View::Favorites` keeps `* unstar`, which is right for all three panes.
+
+- [ ] **Step 16: Run them to verify they pass, and widen the existing hint test**
+
+`the_star_key_is_advertised_wherever_it_can_act` (3322) lists the views where `*` works. Add `View::Queue`, `View::PlaylistDetail` and `View::Search` to that array — they are live from this point on, and a key that works but is never mentioned is the thing that test exists to catch.
+
+Run: `cargo test`
+Expected: PASS.
+
+- [ ] **Step 17: Update the README**
+
+The Keyboard Shortcuts line `*  star / unstar album` becomes two:
 
 ```
-*          star / unstar album · artist · track
+*          star / unstar the row
+Z          star the album or artist the page is about
 ```
 
-- [ ] **Step 14: Run the whole suite and commit**
+- [ ] **Step 18: Commit**
 
 ```bash
-cargo test
 cargo fmt && cargo clippy --all-targets -- -D warnings
 git add src/app.rs src/ui.rs README.md
-git commit -m "feat(starred): star a track from the lists that show it"
+git commit -m "feat(starred): star the row with *, the page's album with Z"
 ```
 
 ---
@@ -686,12 +941,12 @@ git commit -m "feat(starred): star a track from the lists that show it"
 
 **Files:**
 - Modify: `src/queue.rs` — `QueueItem` (39-56), new `set_starred`, `mod tests`
-- Modify: `src/app.rs` — `queue_item` (3232-3245), `star_target`, `apply_song_star`
+- Modify: `src/app.rs` — `queue_item` (3232-3245), `queued_song_star_target`, `apply_song_star`
 - Modify: `src/ui.rs` — `draw_queue` (2006-2103)
 - Test: `src/queue.rs`, `src/app.rs`, `src/ui.rs`
 
 **Interfaces:**
-- Consumes: `StarTarget::Song`, `apply_song_star` from Task 2.
+- Consumes: `StarTarget::Song`, `apply_song_star`, and `queued_song_star_target` (left returning `None`) from Task 2.
 - Produces: `QueueItem.starred: Option<String>`, `Queue::set_starred(&mut self, id: &str, starred: Option<String>) -> bool`.
 
 - [ ] **Step 1: Write the failing test for the saved field**
@@ -777,7 +1032,7 @@ fn star_points_at_the_queued_track_under_the_cursor() {
     app.queue_pin = Some(1);
 
     assert!(matches!(
-        app.star_target(),
+        app.star_target(false),
         Some(StarTarget::Song { ref id, starred: false }) if id == "b"
     ));
 }
@@ -786,14 +1041,14 @@ fn star_points_at_the_queued_track_under_the_cursor() {
 - [ ] **Step 6: Run it to verify it fails**
 
 Run: `cargo test --lib app::tests::star_points_at_the_queued_track_under_the_cursor`
-Expected: FAIL — today `*` in the queue says `nothing here to star`; `star_target` returns `None`.
+Expected: FAIL — today `*` in the queue says `nothing here to star`; `queued_song_star_target` returns `None`.
 
 - [ ] **Step 7: Route the queue row, and patch it back**
 
-`star_target` gains, before the song fallthrough:
+`queued_song_star_target` (left returning `None` by Task 2) becomes:
 
 ```rust
-View::Queue => {
+fn queued_song_star_target(&self) -> Option<StarTarget> {
     let item = self.queue.playback_items().get(self.queue_cursor())?;
     Some(StarTarget::Song {
         id: item.id.clone(),

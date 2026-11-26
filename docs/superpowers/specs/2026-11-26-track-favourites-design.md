@@ -11,11 +11,17 @@ building a mix-tape.
 
 ## Goals
 
-- `*` stars and unstars a track when a track row has the cursor.
+- `*` stars and unstars the row under the cursor — including a track on an
+  album page, where it stars the album today.
+- `Z` stars the album or artist the open page is about, which is what `*` used
+  to do on the album and artist pages. On a page with no subject of its own it
+  does what `*` does.
 - A starred track carries the ★ mark wherever its row is drawn.
 - Starred tracks appear on the Starred page as a third pane, reachable with `Tab`.
 - Enter on a starred track plays it without breaking the app's habit: the list
   is queued behind it, as on an album page or a playlist.
+- Both keys are named on the help sheet and in the bar hint of every page where
+  they act.
 
 ## Non-goals
 
@@ -31,6 +37,30 @@ building a mix-tape.
   differ from every other track list in the app.
 - A star on every row of the Starred page, where every row is starred by
   definition. That is the noise the albums pane already avoids with `NO_STAR`.
+- `*` that stars the album while the cursor sits on one of its track rows. It
+  is the wrong action and it looks like it worked, because the ★ appears a few
+  lines up on the album title rather than on the row you pressed it on.
+
+## The two star keys
+
+Today `*` means "star the page's subject": the album on an album page, the
+artist on an artist page, and the row everywhere else — which only looks
+row-based because most pages *are* lists of their subject. The two pages that
+have both a subject and rows are the album page and the artist page, and that
+is where a track star and the old meaning collide.
+
+`*` becomes "the row under the cursor" everywhere. `Z` keeps the old meaning:
+the album on an album page, the artist on an artist page, and the row
+everywhere else, so it is never a dead key.
+
+The alternative — leaving `*` alone and adding tracks only where `*` is
+currently dead (queue, playlist, search) — was rejected: it needs no new key,
+but it leaves the album page, where you actually listen, unable to star a
+track, and a `*` on a track row keeps silently starring the album.
+
+If a page has rows that cannot be starred but has a subject of its own, `*`
+falls back to the subject: the artist page's biography pane has no row, so `*`
+there still stars the artist.
 
 ## Constraints
 
@@ -66,9 +96,17 @@ can then carry the mark, and `*` in the queue finally has something to act on.
 
 ### Starring
 
-`StarTarget` gains `Song { id, starred }`. `star_target` resolves a song from the
-album page, the artist page's top songs, a playlist, a search song hit, the
-queue, and the starred tracks pane itself.
+`StarTarget` gains `Song { id, starred }`. `star_target` grows a
+`page_subject: bool` parameter and splits in two:
+
+- `row_star_target()` — the row under the cursor: an album, artist or track in
+  every list, a track in the artist page's top songs or a playlist or the queue,
+  and the hit's own kind in search.
+- `page_star_target()` — the album on an album page, the artist on an artist
+  page, nothing elsewhere.
+
+`*` asks for the row and falls back to the page subject; `Z` asks for the page
+subject and falls back to the row. Neither is ever dead where the other is live.
 
 `apply_star` splits into an album path and a song path (it is already split for
 artists): the song path patches the `starred` field in each list that holds the
@@ -76,6 +114,23 @@ song, and drops the row from `favorite_tracks` on unstar, exactly as
 `apply_artist_star` drops an artist.
 
 `open_favorites` keeps `starred.song` instead of discarding it.
+
+### Saying so
+
+The help sheet needs a row for `Z` and the sheet is already 16 rows, one more
+than fits at 80×24. So `z` and `4` — both listen later, one idea — share a cell,
+and the two stars get a row each:
+
+```
+*           star / unstar row
+Z           star album/artist
+z / 4       keep / later page
+```
+
+The bar hint names the key where it differs from the page's neighbour: the
+album page reads `* track · Z album`, the artist page `* row · Z artist`, and
+the queue, playlist and search hints gain `* star`. The help sheet carries the
+general rule; the bar carries the specific answer.
 
 ### Drawing
 
