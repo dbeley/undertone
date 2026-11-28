@@ -85,6 +85,18 @@ fn app_on(server: &FakeServer) -> App {
         username: "demo".into(),
         password: "demo".into(),
     });
+    // A directory per app: these tests run in parallel, and the request count
+    // is zero in every one of them at this point, so a shared path would have
+    // them deleting each other's cache mid-construction.
+    let dir = std::env::temp_dir().join(format!(
+        "undertone-paging-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
     let settings = Settings {
         server: server.base.clone(),
         username: "demo".into(),
@@ -93,16 +105,10 @@ fn app_on(server: &FakeServer) -> App {
         auto_dj: false,
         palette: Palette::Partial,
         backdrop: [0, 0, 0],
-        cache_dir: std::path::PathBuf::from("/tmp/undertone-paging"),
+        cache_dir: dir.clone(),
         cache_bytes: 1 << 20,
         mpv_binary: std::path::PathBuf::from("mpv"),
     };
-    let dir = std::env::temp_dir().join(format!(
-        "undertone-paging-{}-{}",
-        std::process::id(),
-        server.requests.load(Ordering::SeqCst)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
     let art = ArtService::from_settings(ArtProtocol::Symbols, &dir, 1 << 20, None).expect("art");
     App::new(
         client,
@@ -112,9 +118,7 @@ fn app_on(server: &FakeServer) -> App {
         ArtProtocol::Symbols,
         CellSize::FALLBACK,
         80,
-        undertone::listen_later::ListenLater::load(
-            std::env::temp_dir().join("undertone-paging-ll.json"),
-        ),
+        undertone::listen_later::ListenLater::load(dir.join("listen-later.json")),
     )
 }
 
