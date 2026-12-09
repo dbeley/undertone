@@ -186,31 +186,34 @@ impl ArtistPane {
     }
 }
 
-/// The starred page's two lists, one on screen at a time.
+/// The starred page's three lists, one on screen at a time.
 ///
-/// Albums and artists are both things you star, but they are not the same kind
-/// of row: an album opens a track list, an artist opens a page of albums. So
-/// each list keeps its own cursor, scroll and layout, and Tab says which one
-/// the keyboard is talking to.
+/// Albums, artists and tracks are all things you star, but they are not the
+/// same kind of row: an album opens a track list, an artist opens a page of
+/// albums, a track plays. So each list keeps its own cursor, scroll and layout,
+/// and Tab says which one the keyboard is talking to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FavoritePane {
     #[default]
     Albums,
     Artists,
+    Tracks,
 }
 
 impl FavoritePane {
     pub fn next(self) -> Self {
         match self {
             FavoritePane::Albums => FavoritePane::Artists,
-            FavoritePane::Artists => FavoritePane::Albums,
+            FavoritePane::Artists => FavoritePane::Tracks,
+            FavoritePane::Tracks => FavoritePane::Albums,
         }
     }
 
     pub fn prev(self) -> Self {
         match self {
-            FavoritePane::Albums => FavoritePane::Artists,
+            FavoritePane::Albums => FavoritePane::Tracks,
             FavoritePane::Artists => FavoritePane::Albums,
+            FavoritePane::Tracks => FavoritePane::Artists,
         }
     }
 
@@ -218,6 +221,7 @@ impl FavoritePane {
         match self {
             FavoritePane::Albums => "albums",
             FavoritePane::Artists => "artists",
+            FavoritePane::Tracks => "tracks",
         }
     }
 }
@@ -527,7 +531,11 @@ pub struct App {
     pub favorite_artist_selected: usize,
     pub favorite_artist_scroll: usize,
     pub favorite_artists_layout: AlbumLayout,
-    /// Which of the two starred lists has the keyboard.
+    /// Starred tracks, the starred page's third list.
+    pub favorite_tracks: Vec<Song>,
+    pub favorite_track_selected: usize,
+    pub favorite_track_scroll: usize,
+    /// Which of the three starred lists has the keyboard.
     pub favorites_pane: FavoritePane,
     /// The track Auto DJ last tried to extend from, so one barren track is not
     /// retried on every transition. Recorded when the request is sent, not
@@ -579,8 +587,29 @@ pub struct App {
 /// The star is the same request for both - the server takes any id - but each
 /// keeps its own lists, so the local patching has to know which it is.
 enum StarTarget {
-    Album { id: String, starred: bool },
-    Artist { id: String, starred: bool },
+    Album {
+        id: String,
+        starred: bool,
+    },
+    Artist {
+        id: String,
+        starred: bool,
+    },
+    /// A track lives in more places than an album does - the open album, a
+    /// playlist, an artist's top songs, the queue, the starred list - and each
+    /// holds its own copy, so patching one is not patching the others.
+    Song {
+        id: String,
+        starred: bool,
+    },
+}
+
+/// The same answer for a song, wherever it came from.
+fn song_target(song: &Song) -> Option<StarTarget> {
+    Some(StarTarget::Song {
+        id: song.id.clone(),
+        starred: song.starred.is_some(),
+    })
 }
 
 impl App {
@@ -661,6 +690,9 @@ impl App {
             favorite_artist_selected: 0,
             favorite_artist_scroll: 0,
             favorite_artists_layout: AlbumLayout::Grid,
+            favorite_tracks: Vec::new(),
+            favorite_track_selected: 0,
+            favorite_track_scroll: 0,
             favorites_pane: FavoritePane::Albums,
             auto_dj_seed: None,
             auto_dj_rx,
@@ -1005,6 +1037,10 @@ impl App {
                 .playback_items()
                 .get(self.queue_cursor())
                 .map(|item| (*item).clone()),
+            View::Favorites if self.favorites_pane == FavoritePane::Tracks => self
+                .favorite_tracks
+                .get(self.favorite_track_selected)
+                .map(queue_item),
             _ => None,
         };
         item.map(|item| vec![item])
@@ -1402,6 +1438,20 @@ impl App {
         self.play_current();
     }
 
+    /// Enter on the starred tracks: the list is queued from the cursor, the way
+    /// an album page or a playlist queues its own rows.
+    pub fn play_favorite_track(&mut self, index: usize) {
+        if self.favorite_tracks.is_empty() {
+            self.status("no starred tracks");
+            return;
+        }
+        let index = index.min(self.favorite_tracks.len() - 1);
+        let items = Self::to_queue_items(&self.favorite_tracks);
+        self.queue.replace(items);
+        self.queue.jump_to(index);
+        self.play_current();
+    }
+
     /// `i` on an album: the artist behind it.
     pub fn open_album_artist(&mut self) {
         let Some(album) = self.detail.as_ref() else {
@@ -1417,21 +1467,28 @@ impl App {
 
     // ------------------------------------------------------------- favourites
 
-    /// Starred albums and artists (`3`).
+    /// Starred albums, artists and tracks (`3`).
     pub fn open_favorites(&mut self) {
         match self.client.starred() {
             Ok(starred) => {
                 self.favorites = starred.album;
                 self.favorite_artists = starred.artist;
+                self.favorite_tracks = starred.song;
                 self.favorite_selected = self
                     .favorite_selected
                     .min(self.favorites.len().saturating_sub(1));
                 self.favorite_artist_selected = self
                     .favorite_artist_selected
                     .min(self.favorite_artists.len().saturating_sub(1));
+                self.favorite_track_selected = self
+                    .favorite_track_selected
+                    .min(self.favorite_tracks.len().saturating_sub(1));
                 self.jump_to_view(View::Favorites);
-                if self.favorites.is_empty() && self.favorite_artists.is_empty() {
-                    self.status("nothing starred yet - press * on an album or an artist");
+                if self.favorites.is_empty()
+                    && self.favorite_artists.is_empty()
+                    && self.favorite_tracks.is_empty()
+                {
+                    self.status("nothing starred yet - press * on an album, artist or track");
                 }
             }
             Err(err) => self.error(format!("could not load favourites: {err}")),
@@ -1445,7 +1502,7 @@ impl App {
             View::ListenLater => self.listen_albums.get(self.listen_selected),
             View::Favorites => match self.favorites_pane {
                 FavoritePane::Albums => self.favorites.get(self.favorite_selected),
-                FavoritePane::Artists => None,
+                FavoritePane::Artists | FavoritePane::Tracks => None,
             },
             View::ArtistDetail => self
                 .artist_detail
@@ -1457,20 +1514,34 @@ impl App {
         Some((album.clone(), album.starred.is_some()))
     }
 
-    /// `*`: star or unstar whatever the cursor is on.
+    /// `*`: star or unstar the row under the cursor.
     ///
-    /// An album in every album list, an artist on the artists page and on the
-    /// artist page, and either one on the starred page, where both kinds of row
-    /// live. The server's star takes any id, so artists need no second request.
+    /// An album in every album list, an artist on the artists page, a track
+    /// wherever a track row is drawn - including the album page, where the
+    /// album itself wears the star that `Z` toggles. The server's star takes
+    /// any id, so none of this needs a second request.
     pub fn toggle_star(&mut self) {
-        let Some(target) = self.star_target() else {
+        let target = self.star_target(false);
+        self.toggle_star_target(target);
+    }
+
+    /// `Z`: star or unstar the album or artist the open page is about. On a
+    /// page with no subject of its own it does what `*` does, so it is never a
+    /// dead key.
+    pub fn toggle_page_star(&mut self) {
+        let target = self.star_target(true);
+        self.toggle_star_target(target);
+    }
+
+    fn toggle_star_target(&mut self, target: Option<StarTarget>) {
+        let Some(target) = target else {
             self.status("nothing here to star");
             return;
         };
         let (id, starred) = match &target {
-            StarTarget::Album { id, starred } | StarTarget::Artist { id, starred } => {
-                (id.clone(), *starred)
-            }
+            StarTarget::Album { id, starred }
+            | StarTarget::Artist { id, starred }
+            | StarTarget::Song { id, starred } => (id.clone(), *starred),
         };
         let result = if starred {
             self.client.unstar(&id)
@@ -1487,22 +1558,70 @@ impl App {
                 match target {
                     StarTarget::Album { .. } => self.apply_star(&id, !starred),
                     StarTarget::Artist { .. } => self.apply_artist_star(&id, !starred),
+                    StarTarget::Song { .. } => self.apply_song_star(&id, !starred),
                 }
             }
             Err(err) => self.error(format!("could not update star: {err}")),
         }
     }
 
-    /// What `*` would act on here, if anything.
-    fn star_target(&self) -> Option<StarTarget> {
-        match self.view {
-            View::Artists => {
-                let artist = self.artists.get(self.artist_selected)?;
-                Some(StarTarget::Artist {
-                    id: artist.id.clone(),
-                    starred: artist.starred.is_some(),
-                })
+    /// What a star key would act on here, if anything.
+    ///
+    /// `page_subject` asks for the album or artist the page is about (`Z`)
+    /// instead of the row under the cursor (`*`). Each falls back to the other,
+    /// so neither key is dead where its twin is live.
+    fn star_target(&self, page_subject: bool) -> Option<StarTarget> {
+        if page_subject {
+            if let Some(target) = self.page_star_target() {
+                return Some(target);
             }
+        }
+        self.row_star_target().or_else(|| self.page_star_target())
+    }
+
+    /// The row under the cursor.
+    fn row_star_target(&self) -> Option<StarTarget> {
+        match self.view {
+            View::Artists => self.artist_row_target(),
+            View::ArtistDetail => match self.artist_pane {
+                ArtistPane::Albums => match self.artist_left {
+                    ArtistLeft::Songs => self.song_star_target(),
+                    ArtistLeft::Albums => self.album_star_target(),
+                },
+                ArtistPane::Similar => self.artist_row_target(),
+                // No row to speak of, so the page has the last word.
+                ArtistPane::Biography => None,
+            },
+            View::Favorites => match self.favorites_pane {
+                FavoritePane::Albums => self.album_star_target(),
+                FavoritePane::Artists => self.artist_row_target(),
+                FavoritePane::Tracks => self.song_star_target(),
+            },
+            View::PlaylistDetail => self.song_star_target(),
+            View::Queue => self.queued_song_star_target(),
+            // Named here on purpose: without it this falls into the album arm
+            // below and `*` stars the album again.
+            View::AlbumDetail => self.song_star_target(),
+            View::Search => match self.search.hits.get(self.search.selected) {
+                Some(SearchHit::Song(song)) => song_target(song),
+                // The hit carries its own album; `album_under_cursor` has no
+                // Search arm, and does not need one for this.
+                Some(SearchHit::Album(album)) => Some(StarTarget::Album {
+                    id: album.id.clone(),
+                    starred: album.starred.is_some(),
+                }),
+                Some(SearchHit::Artist(_)) => self.artist_row_target(),
+                None => None,
+            },
+            // Every other view is a list of albums.
+            _ => self.album_star_target(),
+        }
+    }
+
+    /// The album or artist the open page is about, when it has one.
+    fn page_star_target(&self) -> Option<StarTarget> {
+        match self.view {
+            View::AlbumDetail => self.album_star_target(),
             View::ArtistDetail => {
                 let detail = self.artist_detail.as_ref()?;
                 Some(StarTarget::Artist {
@@ -1510,19 +1629,121 @@ impl App {
                     starred: detail.starred.is_some(),
                 })
             }
-            View::Favorites if self.favorites_pane == FavoritePane::Artists => {
-                let artist = self.favorite_artists.get(self.favorite_artist_selected)?;
-                Some(StarTarget::Artist {
-                    id: artist.id.clone(),
-                    starred: artist.starred.is_some(),
-                })
+            _ => None,
+        }
+    }
+
+    fn album_star_target(&self) -> Option<StarTarget> {
+        self.album_under_cursor()
+            .map(|(album, starred)| StarTarget::Album {
+                id: album.id,
+                starred,
+            })
+    }
+
+    fn artist_row_target(&self) -> Option<StarTarget> {
+        let artist = match self.view {
+            View::Artists => self.artists.get(self.artist_selected)?,
+            View::Favorites => self.favorite_artists.get(self.favorite_artist_selected)?,
+            View::ArtistDetail => self
+                .artist_info
+                .as_ref()?
+                .similar_artist
+                .get(self.artist_similar_selected)?,
+            View::Search => match self.search.hits.get(self.search.selected)? {
+                SearchHit::Artist(artist) => artist,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(StarTarget::Artist {
+            id: artist.id.clone(),
+            starred: artist.starred.is_some(),
+        })
+    }
+
+    fn song_star_target(&self) -> Option<StarTarget> {
+        song_target(&self.song_under_cursor()?)
+    }
+
+    /// The track under the cursor, from whichever list is holding it.
+    fn song_under_cursor(&self) -> Option<Song> {
+        match self.view {
+            View::AlbumDetail => self
+                .detail
+                .as_ref()?
+                .song
+                .get(self.detail_selected)
+                .cloned(),
+            View::ArtistDetail => self.artist_songs.get(self.artist_song_selected).cloned(),
+            View::PlaylistDetail => self
+                .playlist_detail
+                .as_ref()?
+                .entry
+                .get(self.playlist_selected)
+                .cloned(),
+            View::Favorites => self
+                .favorite_tracks
+                .get(self.favorite_track_selected)
+                .cloned(),
+            View::Search => match self.search.hits.get(self.search.selected)? {
+                SearchHit::Song(song) => Some(song.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The queued track under the cursor. A queue row is a `QueueItem`, not a
+    /// `Song`, so it carries its own copy of the star.
+    fn queued_song_star_target(&self) -> Option<StarTarget> {
+        let items = self.queue.playback_items();
+        let item = items.get(self.queue_cursor())?;
+        Some(StarTarget::Song {
+            id: item.id.clone(),
+            starred: item.starred.is_some(),
+        })
+    }
+
+    /// Reflect a song's star in every list that holds a copy of it.
+    fn apply_song_star(&mut self, song_id: &str, starred: bool) {
+        let stamp = if starred {
+            Some(String::from("now"))
+        } else {
+            None
+        };
+        let patch = |songs: &mut [Song]| {
+            for song in songs {
+                if song.id == song_id {
+                    song.starred = stamp.clone();
+                }
             }
-            _ => {
-                let (album, starred) = self.album_under_cursor()?;
-                Some(StarTarget::Album {
-                    id: album.id,
-                    starred,
-                })
+        };
+        if let Some(album) = self.detail.as_mut() {
+            patch(&mut album.song);
+        }
+        if let Some(playlist) = self.playlist_detail.as_mut() {
+            patch(&mut playlist.entry);
+        }
+        patch(&mut self.artist_songs);
+        // The queue holds copies too, in its own type.
+        self.queue.set_starred(song_id, stamp.clone());
+        // Search results are not refetched on the way back, so the row the key
+        // was pressed on has to learn about the star here or not at all.
+        for hit in &mut self.search.hits {
+            if let SearchHit::Song(song) = hit {
+                if song.id == song_id {
+                    song.starred = stamp.clone();
+                }
+            }
+        }
+        // Patched but never appended: the starred list is the server's, and it
+        // is fetched again whenever the page is opened.
+        patch(&mut self.favorite_tracks);
+        if !starred {
+            self.favorite_tracks.retain(|song| song.id != song_id);
+            if self.favorite_track_selected >= self.favorite_tracks.len() {
+                self.favorite_track_selected = self.favorite_tracks.len().saturating_sub(1);
             }
         }
     }
@@ -2326,10 +2547,12 @@ impl App {
         match view {
             View::Albums => Some(self.layout),
             View::Artists => Some(self.artist_layout),
-            View::Favorites => Some(match self.favorites_pane {
-                FavoritePane::Albums => self.favorites_layout,
-                FavoritePane::Artists => self.favorite_artists_layout,
-            }),
+            View::Favorites => match self.favorites_pane {
+                FavoritePane::Albums => Some(self.favorites_layout),
+                FavoritePane::Artists => Some(self.favorite_artists_layout),
+                // A track list is rows, so it has no wall to toggle.
+                FavoritePane::Tracks => None,
+            },
             View::ListenLater => Some(self.later_layout),
             _ => None,
         }
@@ -2351,6 +2574,7 @@ impl App {
                     self.favorite_artists_layout = layout;
                     self.favorite_artist_scroll = 0;
                 }
+                FavoritePane::Tracks => {}
             },
             View::ListenLater => {
                 self.later_layout = layout;
@@ -2362,6 +2586,11 @@ impl App {
 
     /// `w`: rows or a wall, for whichever list you are looking at.
     pub fn toggle_current_layout(&mut self) {
+        // A track list is rows on any screen; there is no wall to turn it into.
+        if self.view == View::Favorites && self.favorites_pane == FavoritePane::Tracks {
+            self.status("starred tracks: no wall");
+            return;
+        }
         let Some(current) = self.layout_of(self.view) else {
             self.status("this view has no wall");
             return;
@@ -2511,6 +2740,9 @@ impl App {
             KeyCode::Char('5') => self.open_playlists(),
             KeyCode::Char('6') => self.jump_to_view(View::Queue),
             KeyCode::Char('*') => self.toggle_star(),
+            // `Z` is the capital of `z` ("keep this album"): the page's own
+            // album or artist, where `*` takes the row under the cursor.
+            KeyCode::Char('Z') => self.toggle_page_star(),
             KeyCode::Char('h') | KeyCode::Left if self.in_wall() => self.move_horizontal(-1),
             KeyCode::Char('l') | KeyCode::Right if self.in_wall() => self.move_horizontal(1),
             KeyCode::Char('j') | KeyCode::Down => self.move_vertical(1),
@@ -2573,6 +2805,7 @@ impl App {
             View::Favorites => match self.favorites_pane {
                 FavoritePane::Albums => self.favorites.len(),
                 FavoritePane::Artists => self.favorite_artists.len(),
+                FavoritePane::Tracks => self.favorite_tracks.len(),
             },
             View::Queue => self.queue.len(),
             View::ListenLater => self.listen_albums.len(),
@@ -2603,6 +2836,7 @@ impl App {
             View::Favorites => match self.favorites_pane {
                 FavoritePane::Albums => self.favorite_selected,
                 FavoritePane::Artists => self.favorite_artist_selected,
+                FavoritePane::Tracks => self.favorite_track_selected,
             },
             View::Queue => self.queue_cursor(),
             View::ListenLater => self.listen_selected,
@@ -2664,6 +2898,7 @@ impl App {
             View::Favorites => match self.favorites_pane {
                 FavoritePane::Albums => self.favorite_selected = next,
                 FavoritePane::Artists => self.favorite_artist_selected = next,
+                FavoritePane::Tracks => self.favorite_track_selected = next,
             },
             View::Queue => self.queue_pin = Some(next),
             View::ListenLater => self.listen_selected = next,
@@ -2700,6 +2935,7 @@ impl App {
             View::Favorites => match self.favorites_pane {
                 FavoritePane::Albums => self.favorite_selected = next,
                 FavoritePane::Artists => self.favorite_artist_selected = next,
+                FavoritePane::Tracks => self.favorite_track_selected = next,
             },
             View::Queue => self.queue_pin = Some(next),
             View::ListenLater => self.listen_selected = next,
@@ -2794,6 +3030,7 @@ impl App {
                         self.open_artist(&artist.id, &artist.name);
                     }
                 }
+                FavoritePane::Tracks => self.play_favorite_track(self.favorite_track_selected),
             },
             View::Help => {}
         }
@@ -2878,6 +3115,16 @@ impl App {
                 )
             }
         }
+    }
+
+    /// The same for the starred tracks, the third list. Track rows are one
+    /// line each, so this is the plain window scroll.
+    pub fn ensure_favorite_track_visible(&mut self, height: u16) {
+        scroll_into_view(
+            &mut self.favorite_track_selected,
+            &mut self.favorite_track_scroll,
+            usize::from(height).max(1),
+        );
     }
 
     /// Keep the artist-list cursor inside its window.
@@ -3241,6 +3488,7 @@ fn queue_item(song: &Song) -> QueueItem {
         duration: song.duration,
         suffix: song.suffix.clone(),
         bit_rate: song.bit_rate,
+        starred: song.starred.clone(),
     }
 }
 
@@ -5093,6 +5341,81 @@ mod tests {
     }
 
     #[test]
+    fn tab_walks_all_three_starred_lists() {
+        let mut app = app();
+        app.view = View::Favorites;
+        app.favorite_tracks = vec![song("t-1"), song("t-2")];
+
+        assert_eq!(app.favorites_pane, FavoritePane::Albums);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.favorites_pane, FavoritePane::Artists);
+        assert_eq!(app.cursor_len(), 0, "no starred artists in this test");
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.favorites_pane, FavoritePane::Tracks);
+        assert_eq!(app.cursor_len(), 2, "the tracks list has its own length");
+        assert_eq!(
+            app.status.as_ref().map(|status| status.text.as_str()),
+            Some("starred: tracks")
+        );
+        assert_eq!(
+            FavoritePane::Tracks.next(),
+            FavoritePane::Albums,
+            "and round again"
+        );
+        assert_eq!(FavoritePane::Albums.prev(), FavoritePane::Tracks);
+    }
+
+    #[test]
+    fn the_starred_tracks_pane_has_no_wall() {
+        let mut app = app();
+        app.view = View::Favorites;
+        app.favorites_pane = FavoritePane::Tracks;
+
+        app.handle_key(key(KeyCode::Char('w')));
+
+        assert_eq!(app.favorites_layout, AlbumLayout::Grid, "the albums pane");
+        assert_eq!(
+            app.favorite_artists_layout,
+            AlbumLayout::Grid,
+            "the artists pane"
+        );
+        assert_eq!(
+            app.status.as_ref().map(|status| status.text.as_str()),
+            Some("starred tracks: no wall")
+        );
+    }
+
+    #[test]
+    fn enter_on_a_starred_track_queues_the_list_from_the_cursor() {
+        let mut app = app();
+        app.settings.auto_dj = false;
+        let ids = |app: &App| -> Vec<String> {
+            app.queue
+                .items()
+                .iter()
+                .map(|item| item.id.clone())
+                .collect()
+        };
+        app.favorite_tracks = vec![song("s-0"), song("s-1"), song("s-2")];
+        app.favorites_pane = FavoritePane::Tracks;
+        app.favorite_track_selected = 1;
+        app.view = View::Favorites;
+
+        app.handle_key(key(KeyCode::Enter));
+
+        assert_eq!(
+            ids(&app),
+            vec!["s-0", "s-1", "s-2"],
+            "the whole list is queued"
+        );
+        assert_eq!(
+            app.queue.position(),
+            Some(1),
+            "starting where the cursor was"
+        );
+    }
+
+    #[test]
     fn each_starred_list_keeps_its_own_wall() {
         let mut app = app();
         app.view = View::Favorites;
@@ -5116,7 +5439,7 @@ mod tests {
         app.artists = vec![an_artist("ar-1", "Aphex Twin")];
         app.view = View::Artists;
         assert!(matches!(
-            app.star_target(),
+            app.star_target(false),
             Some(StarTarget::Artist { ref id, starred: false }) if id == "ar-1"
         ));
 
@@ -5127,7 +5450,7 @@ mod tests {
         });
         app.view = View::ArtistDetail;
         assert!(matches!(
-            app.star_target(),
+            app.star_target(false),
             Some(StarTarget::Artist { ref id, .. }) if id == "ar-2"
         ));
 
@@ -5139,14 +5462,169 @@ mod tests {
         }];
         app.favorite_artists = vec![an_artist("ar-3", "Autechre")];
         assert!(matches!(
-            app.star_target(),
+            app.star_target(false),
             Some(StarTarget::Album { ref id, .. }) if id == "al-1"
         ));
         app.favorites_pane = FavoritePane::Artists;
         assert!(matches!(
-            app.star_target(),
+            app.star_target(false),
             Some(StarTarget::Artist { ref id, .. }) if id == "ar-3"
         ));
+    }
+
+    #[test]
+    fn star_takes_the_row_and_capital_z_takes_the_page() {
+        let mut app = app();
+
+        // The album page: the row is a track, the page is the album.
+        app.detail = Some(album("al-1", 2));
+        app.detail_selected = 1;
+        app.view = View::AlbumDetail;
+        assert!(matches!(
+            app.star_target(false),
+            Some(StarTarget::Song { ref id, starred: false }) if id == "al-1-1"
+        ));
+        assert!(matches!(
+            app.star_target(true),
+            Some(StarTarget::Album { ref id, .. }) if id == "al-1"
+        ));
+
+        // The artist page's top songs: the row is a track, the page is the artist.
+        app.artist_pane = ArtistPane::Albums;
+        app.artist_left = ArtistLeft::Songs;
+        app.artist_songs = vec![song("top-1")];
+        app.artist_detail = Some(crate::subsonic::ArtistDetail {
+            id: "ar-1".into(),
+            name: "Aphex Twin".into(),
+            ..Default::default()
+        });
+        app.view = View::ArtistDetail;
+        assert!(matches!(
+            app.star_target(false),
+            Some(StarTarget::Song { ref id, .. }) if id == "top-1"
+        ));
+        assert!(matches!(
+            app.star_target(true),
+            Some(StarTarget::Artist { ref id, .. }) if id == "ar-1"
+        ));
+
+        // The biography pane has no row, so `*` falls back to the page's artist.
+        app.artist_pane = ArtistPane::Biography;
+        assert!(matches!(
+            app.star_target(false),
+            Some(StarTarget::Artist { ref id, .. }) if id == "ar-1"
+        ));
+
+        // A page with no subject of its own answers `Z` with the row, so the key
+        // is never dead where `*` works.
+        app.artists = vec![an_artist("ar-2", "Autechre")];
+        app.view = View::Artists;
+        assert!(matches!(
+            app.star_target(true),
+            Some(StarTarget::Artist { ref id, .. }) if id == "ar-2"
+        ));
+    }
+
+    #[test]
+    fn star_takes_the_row_on_the_track_lists() {
+        let mut app = app();
+
+        app.playlist_detail = Some(crate::subsonic::Playlist {
+            entry: vec![song("pl-1")],
+            ..Default::default()
+        });
+        app.view = View::PlaylistDetail;
+        assert!(matches!(
+            app.star_target(false),
+            Some(StarTarget::Song { ref id, .. }) if id == "pl-1"
+        ));
+
+        app.search.hits = vec![
+            crate::app::SearchHit::Song(song("se-1")),
+            crate::app::SearchHit::Album(album("se-al", 1)),
+        ];
+        app.view = View::Search;
+        assert!(matches!(
+            app.star_target(false),
+            Some(StarTarget::Song { ref id, .. }) if id == "se-1"
+        ));
+        app.search.selected = 1;
+        assert!(
+            matches!(
+                app.star_target(false),
+                Some(StarTarget::Album { ref id, .. }) if id == "se-al"
+            ),
+            "an album row stars the album"
+        );
+
+        app.favorite_tracks = vec![song("fa-1")];
+        app.favorites_pane = FavoritePane::Tracks;
+        app.view = View::Favorites;
+        assert!(matches!(
+            app.star_target(false),
+            Some(StarTarget::Song { ref id, .. }) if id == "fa-1"
+        ));
+    }
+
+    #[test]
+    fn star_points_at_the_queued_track_under_the_cursor() {
+        let mut app = app();
+        let mut starred = track("a");
+        starred.starred = Some("now".into());
+        app.queue.replace(vec![starred, track("b")]);
+        app.view = View::Queue;
+        app.queue_pin = Some(1);
+
+        assert!(matches!(
+            app.star_target(false),
+            Some(StarTarget::Song { ref id, starred: false }) if id == "b"
+        ));
+    }
+
+    #[test]
+    fn starring_a_search_hit_marks_the_row_you_pressed_it_on() {
+        // The result list is not refetched on the way back, so the row is the
+        // only feedback the key has.
+        let mut app = app();
+        app.search.hits = vec![crate::app::SearchHit::Song(song("se-1"))];
+
+        app.apply_song_star("se-1", true);
+
+        match &app.search.hits[0] {
+            crate::app::SearchHit::Song(song) => assert!(song.starred.is_some()),
+            other => panic!("still a song row: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn starring_a_track_marks_it_everywhere_it_appears() {
+        let mut app = app();
+        app.detail = Some(album("al-1", 2));
+        app.playlist_detail = Some(crate::subsonic::Playlist {
+            entry: vec![song("al-1-0")],
+            ..Default::default()
+        });
+        app.artist_songs = vec![song("al-1-0")];
+        app.favorite_tracks = vec![song("al-1-0")];
+
+        app.apply_song_star("al-1-0", true);
+
+        assert!(app.detail.as_ref().unwrap().song[0].starred.is_some());
+        assert!(app.playlist_detail.as_ref().unwrap().entry[0]
+            .starred
+            .is_some());
+        assert!(app.artist_songs[0].starred.is_some());
+        assert!(app.favorite_tracks[0].starred.is_some());
+
+        // The row the cursor is on leaves the list, and the cursor stays in range.
+        app.favorite_track_selected = 0;
+        app.apply_song_star("al-1-0", false);
+        assert!(app.detail.as_ref().unwrap().song[0].starred.is_none());
+        assert!(
+            app.favorite_tracks.is_empty(),
+            "an unstarred track leaves the starred list"
+        );
+        assert_eq!(app.favorite_track_selected, 0, "clamped, not past the end");
     }
 
     #[test]
@@ -5411,6 +5889,23 @@ mod tests {
         app.selected = 0;
         app.ensure_visible(100, 24);
         assert_eq!(app.scroll, 0);
+    }
+
+    #[test]
+    fn the_starred_tracks_cursor_scrolls_into_view() {
+        let mut app = app();
+        app.favorite_tracks = (0..50).map(|i| song(&i.to_string())).collect();
+        app.favorite_track_selected = 30;
+
+        // 20 rows of list area, one row per track.
+        app.ensure_favorite_track_visible(20);
+
+        assert!(app.favorite_track_scroll <= app.favorite_track_selected);
+        assert!(app.favorite_track_selected < app.favorite_track_scroll + 20);
+
+        app.favorite_track_selected = 0;
+        app.ensure_favorite_track_visible(20);
+        assert_eq!(app.favorite_track_scroll, 0);
     }
 
     #[test]
