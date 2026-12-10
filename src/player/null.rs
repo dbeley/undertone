@@ -9,6 +9,14 @@ use super::{LoadMode, Player, PlayerError, PlayerEvent, Seek, TrackSource};
 pub struct NullPlayer {
     /// Every track passed to `load`, in order.
     pub loaded: Vec<TrackSource>,
+    /// Entry of `loaded` that is playing, as the backend would report it.
+    pub playlist_pos: usize,
+    /// Playlist edits the app asked for, recorded so tests can prove a queue
+    /// change moved an entry instead of replacing the window.
+    pub moves: Vec<(usize, usize)>,
+    pub removals: Vec<usize>,
+    /// One entry per `insert_next`, holding how many tracks it carried.
+    pub inserts: Vec<usize>,
     pub paused: bool,
     pub volume: u8,
     pub muted: bool,
@@ -40,6 +48,7 @@ impl Player for NullPlayer {
         match mode {
             LoadMode::Replace => {
                 self.loaded.clear();
+                self.playlist_pos = 0;
                 self.events.push(PlayerEvent::FileLoaded);
                 self.events
                     .push(PlayerEvent::Duration(self.reported_duration));
@@ -87,11 +96,52 @@ impl Player for NullPlayer {
 
     fn next(&mut self) -> Result<(), PlayerError> {
         self.steps += 1;
+        if self.playlist_pos + 1 < self.loaded.len() {
+            self.playlist_pos += 1;
+        }
         Ok(())
     }
 
     fn previous(&mut self) -> Result<(), PlayerError> {
         self.steps -= 1;
+        self.playlist_pos = self.playlist_pos.saturating_sub(1);
+        Ok(())
+    }
+
+    fn move_track(&mut self, from: usize, to: usize) -> Result<(), PlayerError> {
+        self.moves.push((from, to));
+        if from < self.loaded.len() && to < self.loaded.len() && from != to {
+            let track = self.loaded.remove(from);
+            self.loaded.insert(to, track);
+            // Keep pointing at the same entry, as mpv does.
+            if self.playlist_pos == from {
+                self.playlist_pos = to;
+            } else if from < self.playlist_pos && to >= self.playlist_pos {
+                self.playlist_pos -= 1;
+            } else if from > self.playlist_pos && to <= self.playlist_pos {
+                self.playlist_pos += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_track(&mut self, index: usize) -> Result<(), PlayerError> {
+        self.removals.push(index);
+        if index < self.loaded.len() {
+            self.loaded.remove(index);
+            if index < self.playlist_pos {
+                self.playlist_pos -= 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn insert_next(&mut self, tracks: &[TrackSource]) -> Result<(), PlayerError> {
+        self.inserts.push(tracks.len());
+        let at = (self.playlist_pos + 1).min(self.loaded.len());
+        for (offset, track) in tracks.iter().enumerate() {
+            self.loaded.insert(at + offset, track.clone());
+        }
         Ok(())
     }
 

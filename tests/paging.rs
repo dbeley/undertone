@@ -128,6 +128,7 @@ fn scrolling_past_a_page_appends_and_then_stops() {
     let mut app = app_on(&server);
 
     app.load_albums();
+    assert!(app.wait_for_loads(), "the first page did not land");
     assert_eq!(app.albums.len(), App::ALBUM_PAGE, "first page");
     assert!(
         !app.albums_exhausted,
@@ -137,6 +138,7 @@ fn scrolling_past_a_page_appends_and_then_stops() {
     // Walk to the end of what is loaded; the lookahead should pull page two.
     app.selected = app.albums.len() - 1;
     app.maybe_load_more();
+    assert!(app.wait_for_loads(), "the second page did not land");
     assert_eq!(
         app.albums.len(),
         2 * App::ALBUM_PAGE,
@@ -145,6 +147,7 @@ fn scrolling_past_a_page_appends_and_then_stops() {
 
     app.selected = app.albums.len() - 1;
     app.maybe_load_more();
+    assert!(app.wait_for_loads(), "the last page did not land");
     assert_eq!(app.albums.len(), 250, "last page is short");
     assert!(app.albums_exhausted, "a short page ends the list");
 
@@ -163,9 +166,11 @@ fn paging_preserves_order_without_duplicates() {
     let server = FakeServer::start(250);
     let mut app = app_on(&server);
     app.load_albums();
+    assert!(app.wait_for_loads(), "the first page did not land");
     while !app.albums_exhausted {
         app.selected = app.albums.len() - 1;
         app.maybe_load_more();
+        assert!(app.wait_for_loads(), "a page did not land");
     }
 
     let ids: Vec<&str> = app.albums.iter().map(|a| a.id.as_str()).collect();
@@ -183,6 +188,7 @@ fn a_catalogue_smaller_than_one_page_never_pages() {
     let server = FakeServer::start(12);
     let mut app = app_on(&server);
     app.load_albums();
+    assert!(app.wait_for_loads(), "the album list did not land");
 
     assert_eq!(app.albums.len(), 12);
     assert!(app.albums_exhausted);

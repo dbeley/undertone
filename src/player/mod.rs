@@ -91,6 +91,25 @@ pub trait Player: Send {
     fn next(&mut self) -> Result<(), PlayerError>;
     fn previous(&mut self) -> Result<(), PlayerError>;
 
+    /// Move one entry of the player's own playlist.
+    ///
+    /// This is what lets a reorder keep playing: replacing the playlist to
+    /// change its order reopens the stream, which audibly cuts the track and
+    /// loses its position. The backend moves the entry instead.
+    fn move_track(&mut self, from: usize, to: usize) -> Result<(), PlayerError>;
+
+    /// Drop one entry from the player's playlist.
+    ///
+    /// Removing a row from the queue must not restart what is playing; mpv
+    /// keeps its current entry when a neighbour goes.
+    fn remove_track(&mut self, index: usize) -> Result<(), PlayerError>;
+
+    /// Put tracks directly after the one that is playing.
+    ///
+    /// The queue's "play next" inserts there; appending and replacing both
+    /// get the order wrong without stopping the current stream.
+    fn insert_next(&mut self, tracks: &[TrackSource]) -> Result<(), PlayerError>;
+
     /// Take every event received since the last call. Never blocks.
     fn drain_events(&mut self) -> Vec<PlayerEvent>;
 

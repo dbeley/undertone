@@ -135,6 +135,7 @@ fn a_failed_album_load_does_not_kill_the_app() {
 
     let mut app = app_for(&format!("http://{addr}"));
     app.load_albums();
+    assert!(app.wait_for_loads(), "the refused request never settled");
 
     // Reported, not fatal, and the app is still usable.
     let status = app.status.as_ref().expect("a status message");

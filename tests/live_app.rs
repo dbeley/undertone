@@ -59,6 +59,7 @@ fn app() -> App {
 fn the_app_loads_a_real_album_list() {
     let mut app = app();
     app.load_albums();
+    assert!(app.wait_for_loads(), "the album list did not load");
     assert!(
         !app.albums.is_empty(),
         "expected albums from the demo server"
@@ -79,7 +80,9 @@ fn the_app_loads_a_real_album_list() {
 fn opening_an_album_and_playing_it_from_the_ui_path() {
     let mut app = app();
     app.load_albums();
+    assert!(app.wait_for_loads(), "the album list did not load");
     app.open_selected_album();
+    assert!(app.wait_for_loads(), "the album did not open");
 
     assert_eq!(app.view, View::AlbumDetail, "Enter should open the album");
     let (name, song_count, first_title) = {
@@ -109,6 +112,7 @@ fn changing_sort_refetches_and_resets_selection() {
     app.load_albums();
     app.selected = 3;
     app.cycle_sort();
+    assert!(app.wait_for_loads(), "the new sort did not load");
     assert_eq!(app.selected, 0);
     assert!(!app.albums.is_empty());
     println!("sort is now {}", app.sort.as_str());
@@ -119,7 +123,9 @@ fn changing_sort_refetches_and_resets_selection() {
 fn skipping_tracks_walks_the_queue() {
     let mut app = app();
     app.load_albums();
+    assert!(app.wait_for_loads(), "the album list did not load");
     app.open_selected_album();
+    assert!(app.wait_for_loads(), "the album did not open");
     app.play_album();
     let first = app.now.track.as_ref().map(|t| t.title.clone());
     app.next_track();
@@ -135,6 +141,7 @@ fn artists_can_be_sorted_three_ways_against_a_real_server() {
 
     let mut app = app();
     app.open_artists();
+    assert!(app.wait_for_loads(), "the artist list did not load");
     assert!(!app.artists.is_empty(), "the demo server has artists");
 
     // Default: most albums first.
@@ -162,6 +169,7 @@ fn artists_can_be_sorted_three_ways_against_a_real_server() {
     let before: Vec<String> = app.artists.iter().map(|a| a.id.clone()).collect();
     app.artist_sort = ArtistSort::MostPlayed;
     app.sort_artists();
+    assert!(app.wait_for_loads(), "the ranking request did not land");
     assert!(
         !app.artist_play_rank.is_empty(),
         "the frequent list should have ranked some artists"
