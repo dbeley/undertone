@@ -9,6 +9,7 @@ pub mod cli;
 pub mod config;
 pub mod event;
 pub mod listen_later;
+pub mod loader;
 pub mod player;
 pub mod process;
 pub mod queue;

@@ -2490,15 +2490,29 @@ fn draw_bar_state(frame: &mut Frame, app: &App, area: Rect) {
         .status
         .as_ref()
         .filter(|status| status.at.elapsed() < crate::app::STATUS_TTL);
-    if let Some(status) = fresh {
+    // A load can outlast a status message's TTL, so while a page is on its way
+    // that is what the line says; it goes as soon as the answer lands.
+    let line = app
+        .busy
+        .as_deref()
+        .map(|text| (text, Style::default().fg(ACCENT)))
+        .or_else(|| {
+            fresh.map(|status| {
+                (
+                    status.text.as_str(),
+                    if status.error {
+                        Style::default().fg(Color::Red)
+                    } else {
+                        Style::default().fg(ACCENT)
+                    },
+                )
+            })
+        });
+    if let Some((text, style)) = line {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                truncate_chars(&status.text, usize::from(area.width)),
-                if status.error {
-                    Style::default().fg(Color::Red)
-                } else {
-                    Style::default().fg(ACCENT)
-                },
+                truncate_chars(text, usize::from(area.width)),
+                style,
             ))),
             Rect {
                 y: area.y,

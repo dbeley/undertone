@@ -254,6 +254,26 @@ impl Player for MpvPlayer {
         self.command(&["playlist-prev"])
     }
 
+    fn move_track(&mut self, from: usize, to: usize) -> Result<(), PlayerError> {
+        let from = from.to_string();
+        let to = to.to_string();
+        self.command(&["playlist-move", &from, &to])
+    }
+
+    fn remove_track(&mut self, index: usize) -> Result<(), PlayerError> {
+        let index = index.to_string();
+        self.command(&["playlist-remove", &index])
+    }
+
+    fn insert_next(&mut self, tracks: &[TrackSource]) -> Result<(), PlayerError> {
+        // `insert-next` inserts one entry at a time directly after the playing
+        // one, so sending a batch in reverse is what keeps its order.
+        for track in tracks.iter().rev() {
+            self.command(&["loadfile", &track.url, "insert-next"])?;
+        }
+        Ok(())
+    }
+
     fn drain_events(&mut self) -> Vec<PlayerEvent> {
         let mut events = Vec::new();
         while let Ok(event) = self.events.try_recv() {
@@ -430,6 +450,81 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(saw_position, "expected a time-pos event from mpv");
+        player.shutdown();
+    }
+
+    #[test]
+    fn playlist_edits_keep_the_current_track_playing() {
+        if !mpv_available() {
+            eprintln!("skipping: mpv not on PATH");
+            return;
+        }
+        // Three distinct files, so a move or a removal is visible in which
+        // entry mpv reports as playing.
+        let first = wav_fixture(2);
+        let second = std::env::temp_dir().join("undertone-edits-b.wav");
+        let third = std::env::temp_dir().join("undertone-edits-c.wav");
+        std::fs::copy(&first, &second).expect("copy second");
+        std::fs::copy(&first, &third).expect("copy third");
+
+        let options = MpvOptions {
+            audio_output: Some("null".to_string()),
+            socket_path: std::env::temp_dir()
+                .join(format!("undertone-edits-{}.sock", std::process::id())),
+            ..Default::default()
+        };
+        let mut player = MpvPlayer::spawn(&options).expect("spawn mpv");
+        let tracks: Vec<TrackSource> = [&first, &second, &third]
+            .iter()
+            .enumerate()
+            .map(|(index, path)| TrackSource {
+                url: format!("file://{}", path.display()),
+                title: format!("track {index}"),
+            })
+            .collect();
+        player.load(&tracks, LoadMode::Replace).expect("load");
+        player.play().expect("play");
+
+        let wait_for_pos = |player: &mut MpvPlayer, want: usize| -> bool {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                for event in player.drain_events() {
+                    if event == PlayerEvent::PlaylistPos(want) {
+                        return true;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            false
+        };
+
+        assert!(
+            wait_for_pos(&mut player, 0),
+            "mpv should report the first entry playing"
+        );
+
+        // Moving the playing entry must keep it playing, at its new index.
+        player.move_track(0, 1).expect("move");
+        assert!(
+            wait_for_pos(&mut player, 1),
+            "the playing entry should now sit at index 1"
+        );
+
+        // Removing a neighbour must not stop playback, and inserting next
+        // must put the track straight after the playing one.
+        player.remove_track(2).expect("remove");
+        player
+            .insert_next(&[TrackSource {
+                url: format!("file://{}", third.display()),
+                title: "inserted".into(),
+            }])
+            .expect("insert next");
+        player.next().expect("next");
+
+        assert!(
+            wait_for_pos(&mut player, 2),
+            "the inserted track should be directly after the playing one"
+        );
         player.shutdown();
     }
 

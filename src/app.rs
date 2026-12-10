@@ -1,8 +1,9 @@
 //! Application state and input handling.
 //!
 //! Deliberately free of terminal I/O so it can be tested: keys go in, state
-//! changes, and `ui::draw` renders it. The only blocking calls are explicit
-//! user actions (opening an album, changing sort), never the tick path.
+//! changes, and `ui::draw` renders it. Network work is never done here: pages
+//! are fetched by `loader` on their own threads and spliced in by `pump`, so a
+//! slow server cannot stop the keyboard from being read.
 
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -12,6 +13,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::art::ArtService;
 use crate::config::Settings;
 use crate::listen_later::ListenLater;
+use crate::loader::{ArtistLoaded, Loaded, Loader};
 use crate::player::{
     EndReason, LoadMode, Player, PlayerEvent, ScrobbleAction, Scrobbler, Seek, TrackSource,
 };
@@ -546,9 +548,9 @@ pub struct App {
     /// A handle those threads reply on.
     auto_dj_tx: Sender<AutoDjFetch>,
     /// Where to jump once the next load reports `FileLoaded`. Set by a restored
-    /// session and by a window rebuilt mid-track (reorder, insert, remove):
-    /// a seek sent before mpv has the stream open is dropped, and the track
-    /// restarts from the top instead.
+    /// session and by the rare window rebuild that still happens (a queue move
+    /// across the window's edge): a seek sent before mpv has the stream open is
+    /// dropped, and the track restarts from the top instead.
     pub pending_seek: Option<f64>,
     pub selected: usize,
     pub scroll: usize,
@@ -565,6 +567,27 @@ pub struct App {
 
     pub now: NowPlaying,
     pub status: Option<Status>,
+    /// What a page is doing while the user waits: shown instead of `status`
+    /// and without its expiry, because a load can outlast a message.
+    pub busy: Option<String>,
+    /// Page fetches running off the UI thread, and their answers.
+    loader: Loader,
+    /// Identity of the album list. A page asked for before `load_albums` reset
+    /// the list is discarded, not appended to the new one.
+    album_generation: u64,
+    album_page_pending: bool,
+    /// The latest navigation request. Only that one may change the view.
+    load_seq: u64,
+    /// Bumped by every navigation, so a page the user has walked away from
+    /// lands nowhere instead of yanking them back.
+    nav_epoch: u64,
+    /// The frequent-album list the most-played artist sort ranks from.
+    rank_generation: u64,
+    rank_pending: bool,
+    rank_loaded: bool,
+    rank_failed: bool,
+    artists_pending: bool,
+    playlists_pending: bool,
     pub should_quit: bool,
     pub needs_redraw: bool,
     /// Set when the screen must be cleared, not merely redrawn: erasing a
@@ -707,6 +730,18 @@ impl App {
             queue_view_scroll: 0,
             now: NowPlaying::default(),
             status: None,
+            busy: None,
+            loader: Loader::new(),
+            album_generation: 0,
+            album_page_pending: false,
+            load_seq: 0,
+            nav_epoch: 0,
+            rank_generation: 0,
+            rank_pending: false,
+            rank_loaded: false,
+            rank_failed: false,
+            artists_pending: false,
+            playlists_pending: false,
             should_quit: false,
             needs_redraw: true,
             needs_clear: false,
@@ -737,6 +772,23 @@ impl App {
         self.needs_redraw = true;
     }
 
+    /// Start a page load that will navigate when it lands.
+    ///
+    /// Returns the identity the answer must carry: the newest request wins,
+    /// and any navigation in the meantime invalidates it. `busy` is left set
+    /// until that answer arrives, so the bar can say what is being waited for.
+    fn begin_load(&mut self, message: impl Into<String>) -> (u64, u64) {
+        self.load_seq += 1;
+        self.busy = Some(message.into());
+        self.needs_redraw = true;
+        (self.load_seq, self.nav_epoch)
+    }
+
+    /// Whether an answer still belongs on screen.
+    fn load_is_current(&self, seq: u64, epoch: u64) -> bool {
+        seq == self.load_seq && epoch == self.nav_epoch
+    }
+
     // ---------------------------------------------------------------- data
 
     /// Albums requested per page. Navidrome caps `getAlbumList2` at 500; a
@@ -750,8 +802,12 @@ impl App {
 
     /// Albums fetched per scroll. Random order lands here.
     pub fn load_albums(&mut self) {
+        self.album_generation += 1;
         self.albums.clear();
         self.albums_exhausted = false;
+        // A page asked for by the previous list is now stale; its answer must
+        // not clear the in-flight marker for the one started below.
+        self.album_page_pending = false;
         self.selected = 0;
         self.scroll = 0;
         self.fetch_album_page();
@@ -759,8 +815,12 @@ impl App {
     }
 
     /// Append the next page. Called when the cursor nears the loaded end.
+    ///
+    /// The request runs on its own thread. It used to run here, on the UI
+    /// thread, which is why reaching the end of a page on a slow link froze
+    /// the wall - including the keys the user was pressing to get there.
     pub fn fetch_album_page(&mut self) {
-        if self.albums_exhausted {
+        if self.albums_exhausted || self.album_page_pending {
             return;
         }
         let query = AlbumListQuery {
@@ -769,32 +829,18 @@ impl App {
             offset: self.albums.len() as u32,
             ..Default::default()
         };
-        match self.client.album_list(&query) {
-            Ok(page) => {
-                let returned = page.len();
-                self.albums.extend(page);
-                // A short page is the last one. Some servers return exactly
-                // `size` items and then an empty page; the next fetch handles
-                // that without looping, since an empty page trips this too.
-                if returned < Self::ALBUM_PAGE {
-                    self.albums_exhausted = true;
-                }
-                self.needs_redraw = true;
-            }
-            Err(err) => {
-                // Do not retry on every keystroke; the user can press R.
-                self.albums_exhausted = true;
-                self.error(format!("could not load more albums: {err}"));
-            }
-        }
+        let generation = self.album_generation;
+        let offset = self.albums.len();
+        let client = self.client.clone();
+        self.album_page_pending = true;
+        self.loader.spawn(move || Loaded::AlbumPage {
+            generation,
+            offset,
+            result: client.album_list(&query).map_err(|err| err.to_string()),
+        });
     }
 
     /// Fetch ahead when the cursor is within a screen of the end.
-    ///
-    /// Blocking on purpose: one page is a single request, and the alternative
-    /// is a background thread whose results have to be spliced into a list the
-    /// cursor indexes. A brief hitch only when crossing a page boundary beats
-    /// that complexity on hardware this slow.
     pub fn maybe_load_more(&mut self) {
         if self.albums_exhausted || self.albums.is_empty() {
             return;
@@ -839,7 +885,7 @@ impl App {
 
     /// Order the artist list in place.
     pub fn sort_artists(&mut self) {
-        if self.artist_sort == ArtistSort::MostPlayed && self.artist_play_rank.is_empty() {
+        if self.artist_sort == ArtistSort::MostPlayed && !self.rank_loaded {
             self.load_artist_play_rank();
         }
         match self.artist_sort {
@@ -868,27 +914,27 @@ impl App {
     }
 
     /// Rank artists by how early their albums appear in the frequent list.
+    ///
+    /// This is a list request of its own, so it runs in the background too:
+    /// picking the most-played sort must not freeze the artists page.
     fn load_artist_play_rank(&mut self) {
+        if self.rank_pending || self.rank_failed {
+            return;
+        }
         let query = AlbumListQuery {
             kind: AlbumListType::Frequent,
             size: 500,
             offset: 0,
             ..Default::default()
         };
-        match self.client.album_list(&query) {
-            Ok(albums) => {
-                let mut rank: std::collections::HashMap<String, usize> =
-                    std::collections::HashMap::new();
-                for album in albums {
-                    if let Some(artist_id) = album.artist_id {
-                        let next = rank.len();
-                        rank.entry(artist_id).or_insert(next);
-                    }
-                }
-                self.artist_play_rank = rank;
-            }
-            Err(err) => self.error(format!("could not rank artists: {err}")),
-        }
+        self.rank_generation += 1;
+        let generation = self.rank_generation;
+        let client = self.client.clone();
+        self.rank_pending = true;
+        self.loader.spawn(move || Loaded::PlayRank {
+            generation,
+            result: client.album_list(&query).map_err(|err| err.to_string()),
+        });
     }
 
     pub fn open_selected_album(&mut self) {
@@ -899,20 +945,21 @@ impl App {
     }
 
     /// Fetch and show one album's detail view.
+    ///
+    /// The track list needs a request, so it runs off the UI thread: the album
+    /// page opens when the tracks arrive, and the bar says what is loading
+    /// meanwhile.
     fn open_album(&mut self, album: Album) {
         let id = album.id.clone();
         let name = album.name.clone();
-        match self.client.album(&id) {
-            Ok(album) => {
-                self.detail = Some(album);
-                self.detail_selected = 0;
-                self.detail_scroll = 0;
-                self.set_view(View::AlbumDetail);
-            }
-            Err(err) => {
-                self.error(format!("could not open {name}: {err}"));
-            }
-        }
+        let (seq, epoch) = self.begin_load(format!("loading {name}..."));
+        let client = self.client.clone();
+        self.loader.spawn(move || Loaded::Album {
+            seq,
+            epoch,
+            name,
+            result: client.album(&id).map_err(|err| err.to_string()),
+        });
     }
 
     // -------------------------------------------------------- listen later
@@ -993,14 +1040,14 @@ impl App {
             self.status("nothing under the cursor to queue");
             return;
         };
-        match self.client.album(&album.id) {
-            Ok(full) if !full.song.is_empty() => {
-                let items = Self::to_queue_items(&full.song);
-                self.enqueue(items, at_end);
-            }
-            Ok(_) => self.status(format!("{} has no tracks", album.name)),
-            Err(err) => self.error(format!("could not queue {}: {err}", album.name)),
-        }
+        let name = album.name.clone();
+        let client = self.client.clone();
+        self.status(format!("queueing {name}..."));
+        self.loader.spawn(move || Loaded::QueueAlbum {
+            at_end,
+            name,
+            result: client.album(&album.id).map_err(|err| err.to_string()),
+        });
     }
 
     /// The single song under the cursor, for a key that only makes sense on a
@@ -1056,11 +1103,29 @@ impl App {
         if at_end {
             self.queue.append(items);
         } else {
+            // Hand the new tracks to the player in place, right after the one
+            // that is playing. Replacing the whole window to insert them cut
+            // the track and relied on a seek to put it back, which is the
+            // stutter "queue this next" used to cause.
+            let tracks: Vec<TrackSource> = items
+                .iter()
+                .map(|item| TrackSource {
+                    url: self.stream_url(&item.id),
+                    title: item.title.clone(),
+                })
+                .collect();
+            let in_window = self.queue.position().is_some_and(|pos| {
+                pos >= self.now.playlist_base
+                    && pos < self.now.playlist_base + self.now.playlist_len
+            });
             self.queue.insert_after_current(items);
-            // The player already holds the old next tracks. Inserting between
-            // them and what is playing only works if its window is rebuilt,
-            // otherwise mpv walks straight past the track just queued.
-            self.reload_player_window();
+            if self.now.loaded {
+                if in_window && self.player.insert_next(&tracks).is_ok() {
+                    self.now.playlist_len += count;
+                } else {
+                    self.reload_player_window();
+                }
+            }
         }
         self.queue_view_scroll = 0;
         self.status(format!(
@@ -1159,7 +1224,13 @@ impl App {
             // closer to the front.
             self.now.playlist_base = base - 1;
         } else if in_window {
-            self.reload_player_window();
+            // Drop the entry from mpv's own playlist: it keeps playing the
+            // current track, whereas rebuilding the window would restart it.
+            if self.player.remove_track(index - base).is_ok() {
+                self.now.playlist_len = self.now.playlist_len.saturating_sub(1);
+            } else {
+                self.reload_player_window();
+            }
         }
         self.status(format!("removed {}", removed.title));
     }
@@ -1192,9 +1263,10 @@ impl App {
 
     /// `J` / `K`: move the selected queue row down / up.
     ///
-    /// The cursor follows the row you are carrying, and the player window is
-    /// rebuilt when something is playing because mpv holds its own copy of the
-    /// order.
+    /// The cursor follows the row you are carrying. mpv owns its own copy of
+    /// the order, so the entry is moved there too - one command, playback
+    /// untouched. Rebuilding the window instead is what used to cut the track
+    /// (and, when the follow-up seek was dropped, restart it) on every keypress.
     pub fn move_queue_item(&mut self, delta: i32) {
         if self.view != View::Queue || self.queue.len() < 2 {
             return;
@@ -1207,7 +1279,19 @@ impl App {
         if self.queue_pin.is_some() {
             self.queue_pin = Some(to);
         }
-        self.reload_player_window();
+        if self.now.loaded {
+            let base = self.now.playlist_base;
+            let end = base + self.now.playlist_len;
+            if from >= base && from < end && to >= base && to < end {
+                if self.player.move_track(from - base, to - base).is_err() {
+                    self.reload_player_window();
+                }
+            } else {
+                // Only a move across the window's edge changes which entries
+                // mpv holds; that case still needs the window rebuilt.
+                self.reload_player_window();
+            }
+        }
     }
 
     // ---------------------------------------------------------------- artists
@@ -1222,29 +1306,17 @@ impl App {
             return;
         }
 
-        match self.client.search(&query) {
-            Ok(result) => {
-                self.search.hits = result
-                    .album
-                    .into_iter()
-                    .map(SearchHit::Album)
-                    .chain(result.artist.into_iter().map(SearchHit::Artist))
-                    .chain(result.song.into_iter().map(SearchHit::Song))
-                    .collect();
-                self.search.selected = 0;
-                self.search.scroll = 0;
-                if self.view != View::Search {
-                    self.set_view(View::Search);
-                }
-                let found = self.search.hits.len();
-                if found == 0 {
-                    self.status(format!("nothing found for “{query}”"));
-                } else {
-                    self.status(format!("{found} results for “{query}”"));
-                }
+        let (seq, epoch) = self.begin_load(format!("searching for “{query}”..."));
+        let client = self.client.clone();
+        self.loader.spawn(move || {
+            let result = client.search(&query).map_err(|err| err.to_string());
+            Loaded::Search {
+                seq,
+                epoch,
+                query,
+                result,
             }
-            Err(err) => self.error(format!("search failed: {err}")),
-        }
+        });
     }
 
     /// `o` on a search result: the album the row belongs to.
@@ -1304,14 +1376,18 @@ impl App {
     /// edits it, and `R` re-reads it like every other list.
     pub fn open_playlists(&mut self) {
         if !self.playlists_loaded {
-            match self.client.playlists() {
-                Ok(playlists) => self.playlists = playlists,
-                Err(err) => {
-                    self.error(format!("could not load playlists: {err}"));
-                    return;
-                }
+            if self.playlists_pending {
+                return;
             }
-            self.playlists_loaded = true;
+            self.playlists_pending = true;
+            let (seq, epoch) = self.begin_load("loading playlists...");
+            let client = self.client.clone();
+            self.loader.spawn(move || Loaded::Playlists {
+                seq,
+                epoch,
+                result: client.playlists().map_err(|err| err.to_string()),
+            });
+            return;
         }
         self.jump_to_view(View::Playlists);
         self.playlist_selected = 0;
@@ -1323,15 +1399,14 @@ impl App {
 
     /// One playlist, with its entries.
     pub fn open_playlist(&mut self, id: &str) {
-        match self.client.playlist(id) {
-            Ok(playlist) => {
-                self.playlist_detail = Some(playlist);
-                self.playlist_selected = 0;
-                self.playlist_detail_scroll = 0;
-                self.set_view(View::PlaylistDetail);
-            }
-            Err(err) => self.error(format!("could not load playlist: {err}")),
-        }
+        let id = id.to_string();
+        let (seq, epoch) = self.begin_load("loading playlist...");
+        let client = self.client.clone();
+        self.loader.spawn(move || Loaded::Playlist {
+            seq,
+            epoch,
+            result: client.playlist(&id).map_err(|err| err.to_string()),
+        });
     }
 
     /// Put the whole playlist in the queue and start at `index`.
@@ -1353,21 +1428,18 @@ impl App {
     /// The artist list (`2`), fetched once and kept.
     pub fn open_artists(&mut self) {
         if self.artists.is_empty() {
-            match self.client.artists() {
-                Ok(index) => {
-                    // The server groups artists by initial; flatten it, because
-                    // a flat list is what a keyboard can traverse.
-                    self.artists = index
-                        .index
-                        .into_iter()
-                        .flat_map(|group| group.artist)
-                        .collect();
-                }
-                Err(err) => {
-                    self.error(format!("could not load artists: {err}"));
-                    return;
-                }
+            if self.artists_pending {
+                return;
             }
+            self.artists_pending = true;
+            let (seq, epoch) = self.begin_load("loading artists...");
+            let client = self.client.clone();
+            self.loader.spawn(move || Loaded::Artists {
+                seq,
+                epoch,
+                result: client.artists().map_err(|err| err.to_string()),
+            });
+            return;
         }
         self.jump_to_view(View::Artists);
         self.sort_artists();
@@ -1388,6 +1460,10 @@ impl App {
     /// The albums come from `getArtist` and are required; the biography and
     /// similar artists come from `getArtistInfo2` and are not. A server without
     /// that endpoint (or without Last.fm data) still gets a usable page.
+    ///
+    /// All three requests run in the background together: opening an artist
+    /// used to fire them one after another on the UI thread, which is exactly
+    /// the freeze this key was complained about.
     pub fn open_artist(&mut self, id: &str, name: &str) {
         // Following a similar artist from an artist page overwrites that page,
         // so remember where we are *before* the new data lands. `set_view`
@@ -1396,33 +1472,32 @@ impl App {
             return;
         }
         let here = self.location();
-        match self.client.artist(id) {
-            Ok(detail) => {
-                self.nav_stack.push(here);
-                self.forward_stack.clear();
-                self.artist_detail = Some(detail);
-                self.artist_album_selected = 0;
-                self.artist_album_scroll = 0;
-                self.artist_pane = ArtistPane::Albums;
-                self.artist_similar_selected = 0;
-                self.artist_similar_scroll = 0;
-                self.artist_bio_scroll = 0;
-                self.artist_left = ArtistLeft::Albums;
-                self.artist_song_selected = 0;
-                self.artist_song_scroll = 0;
-                self.artist_info = self.client.artist_info(id).ok();
+        let id = id.to_string();
+        let artist_name = name.to_string();
+        let (seq, epoch) = self.begin_load(format!("loading {name}..."));
+        let client = self.client.clone();
+        let top = Self::TOP_SONGS;
+        self.loader.spawn(move || {
+            let result = (|| {
+                let detail = client.artist(&id).map_err(|err| err.to_string())?;
+                let info = client.artist_info(&id).ok();
                 // Top songs are keyed by artist *name*, and are optional: a
                 // server without listening history returns nothing.
-                self.artist_songs = self
-                    .client
-                    .top_songs(name, Self::TOP_SONGS)
-                    .unwrap_or_default();
-                self.view = View::ArtistDetail;
-                self.needs_clear = true;
-                self.needs_redraw = true;
+                let songs = client.top_songs(&artist_name, top).unwrap_or_default();
+                Ok(Box::new(ArtistLoaded {
+                    detail,
+                    info,
+                    songs,
+                }))
+            })();
+            Loaded::Artist {
+                seq,
+                epoch,
+                name: artist_name,
+                here,
+                result,
             }
-            Err(err) => self.error(format!("could not open {name}: {err}")),
-        }
+        });
     }
 
     /// Play a top song, with the rest of the artist's top songs behind it.
@@ -1469,30 +1544,13 @@ impl App {
 
     /// Starred albums, artists and tracks (`3`).
     pub fn open_favorites(&mut self) {
-        match self.client.starred() {
-            Ok(starred) => {
-                self.favorites = starred.album;
-                self.favorite_artists = starred.artist;
-                self.favorite_tracks = starred.song;
-                self.favorite_selected = self
-                    .favorite_selected
-                    .min(self.favorites.len().saturating_sub(1));
-                self.favorite_artist_selected = self
-                    .favorite_artist_selected
-                    .min(self.favorite_artists.len().saturating_sub(1));
-                self.favorite_track_selected = self
-                    .favorite_track_selected
-                    .min(self.favorite_tracks.len().saturating_sub(1));
-                self.jump_to_view(View::Favorites);
-                if self.favorites.is_empty()
-                    && self.favorite_artists.is_empty()
-                    && self.favorite_tracks.is_empty()
-                {
-                    self.status("nothing starred yet - press * on an album, artist or track");
-                }
-            }
-            Err(err) => self.error(format!("could not load favourites: {err}")),
-        }
+        let (seq, epoch) = self.begin_load("loading starred...");
+        let client = self.client.clone();
+        self.loader.spawn(move || Loaded::Favorites {
+            seq,
+            epoch,
+            result: client.starred().map_err(|err| err.to_string()),
+        });
     }
 
     /// The album the cursor is on, and whether it is currently starred.
@@ -1916,10 +1974,10 @@ impl App {
 
     /// Rebuild the player's lookahead window around the track that is playing.
     ///
-    /// Used when the queue changes under the player - inserting a track "next"
-    /// is the case that matters. The window is replaced, so the stream restarts
-    /// and is seeked back to where it was; state that belongs to the play
-    /// (scrobble progress, listened time) is left alone.
+    /// Only used when the queue changes in a way mpv cannot be told about
+    /// incrementally: a move across the window's edge, or an IPC command that
+    /// failed. Replacing the window restarts the stream and is seeked back to
+    /// where it was; state that belongs to the play is left alone.
     fn reload_player_window(&mut self) {
         if !self.now.loaded {
             return;
@@ -2299,11 +2357,279 @@ impl App {
 
     // --------------------------------------------------------------- events
 
+    /// Splice finished background fetches into the state.
+    ///
+    /// Runs on the UI thread, from `pump`, so lists the cursor indexes are
+    /// never changed while a key is being handled. An answer whose request has
+    /// been superseded, or whose list has been replaced, is dropped.
+    fn drain_loads(&mut self) {
+        for loaded in self.loader.drain() {
+            match loaded {
+                Loaded::AlbumPage {
+                    generation,
+                    offset,
+                    result,
+                } => {
+                    if generation != self.album_generation {
+                        continue;
+                    }
+                    // The answer belongs to the current list; clear the marker
+                    // even if its offset is no longer the end.
+                    self.album_page_pending = false;
+                    if offset != self.albums.len() {
+                        continue;
+                    }
+                    match result {
+                        Ok(page) => {
+                            let returned = page.len();
+                            self.albums.extend(page);
+                            // A short page is the last one. Some servers return
+                            // exactly `size` items and then an empty page; the
+                            // next fetch handles that without looping.
+                            if returned < Self::ALBUM_PAGE {
+                                self.albums_exhausted = true;
+                            }
+                            self.needs_redraw = true;
+                        }
+                        Err(err) => {
+                            // Do not retry on every keystroke; `R` asks again.
+                            self.albums_exhausted = true;
+                            self.error(format!("could not load more albums: {err}"));
+                        }
+                    }
+                }
+                Loaded::Album {
+                    seq,
+                    epoch,
+                    name,
+                    result,
+                } => {
+                    if !self.load_is_current(seq, epoch) {
+                        continue;
+                    }
+                    self.busy = None;
+                    match result {
+                        Ok(album) => {
+                            self.detail = Some(album);
+                            self.detail_selected = 0;
+                            self.detail_scroll = 0;
+                            self.set_view(View::AlbumDetail);
+                        }
+                        Err(err) => self.error(format!("could not open {name}: {err}")),
+                    }
+                }
+                Loaded::Artist {
+                    seq,
+                    epoch,
+                    name,
+                    here,
+                    result,
+                } => {
+                    if !self.load_is_current(seq, epoch) {
+                        continue;
+                    }
+                    self.busy = None;
+                    match result {
+                        Ok(page) => {
+                            self.nav_stack.push(here);
+                            self.forward_stack.clear();
+                            self.artist_detail = Some(page.detail);
+                            self.artist_info = page.info;
+                            self.artist_songs = page.songs;
+                            self.artist_album_selected = 0;
+                            self.artist_album_scroll = 0;
+                            self.artist_pane = ArtistPane::Albums;
+                            self.artist_similar_selected = 0;
+                            self.artist_similar_scroll = 0;
+                            self.artist_bio_scroll = 0;
+                            self.artist_left = ArtistLeft::Albums;
+                            self.artist_song_selected = 0;
+                            self.artist_song_scroll = 0;
+                            self.view = View::ArtistDetail;
+                            self.nav_epoch += 1;
+                            self.needs_clear = true;
+                            self.needs_redraw = true;
+                        }
+                        Err(err) => self.error(format!("could not open {name}: {err}")),
+                    }
+                }
+                Loaded::Artists { seq, epoch, result } => {
+                    // This answer ends the request whether or not it is still
+                    // wanted, so the next `2` must not be swallowed by a stale
+                    // in-flight marker.
+                    self.artists_pending = false;
+                    if !self.load_is_current(seq, epoch) {
+                        continue;
+                    }
+                    self.busy = None;
+                    match result {
+                        Ok(index) => {
+                            // The server groups artists by initial; flatten it,
+                            // because a flat list is what a keyboard traverses.
+                            self.artists = index
+                                .index
+                                .into_iter()
+                                .flat_map(|group| group.artist)
+                                .collect();
+                            self.jump_to_view(View::Artists);
+                            self.sort_artists();
+                            if self.artists.is_empty() {
+                                self.status("no artists on this server");
+                            }
+                        }
+                        Err(err) => self.error(format!("could not load artists: {err}")),
+                    }
+                }
+                Loaded::Favorites { seq, epoch, result } => {
+                    if !self.load_is_current(seq, epoch) {
+                        continue;
+                    }
+                    self.busy = None;
+                    match result {
+                        Ok(starred) => {
+                            self.favorites = starred.album;
+                            self.favorite_artists = starred.artist;
+                            self.favorite_tracks = starred.song;
+                            self.favorite_selected = self
+                                .favorite_selected
+                                .min(self.favorites.len().saturating_sub(1));
+                            self.favorite_artist_selected = self
+                                .favorite_artist_selected
+                                .min(self.favorite_artists.len().saturating_sub(1));
+                            self.favorite_track_selected = self
+                                .favorite_track_selected
+                                .min(self.favorite_tracks.len().saturating_sub(1));
+                            self.jump_to_view(View::Favorites);
+                            if self.favorites.is_empty()
+                                && self.favorite_artists.is_empty()
+                                && self.favorite_tracks.is_empty()
+                            {
+                                self.status(
+                                    "nothing starred yet - press * on an album, artist or track",
+                                );
+                            }
+                        }
+                        Err(err) => self.error(format!("could not load favourites: {err}")),
+                    }
+                }
+                Loaded::Playlists { seq, epoch, result } => {
+                    self.playlists_pending = false;
+                    if !self.load_is_current(seq, epoch) {
+                        continue;
+                    }
+                    self.busy = None;
+                    match result {
+                        Ok(playlists) => {
+                            self.playlists = playlists;
+                            self.playlists_loaded = true;
+                            self.jump_to_view(View::Playlists);
+                            self.playlist_selected = 0;
+                            self.playlist_scroll = 0;
+                            if self.playlists.is_empty() {
+                                self.status("no playlists on this server");
+                            }
+                        }
+                        Err(err) => self.error(format!("could not load playlists: {err}")),
+                    }
+                }
+                Loaded::Playlist { seq, epoch, result } => {
+                    if !self.load_is_current(seq, epoch) {
+                        continue;
+                    }
+                    self.busy = None;
+                    match result {
+                        Ok(playlist) => {
+                            self.playlist_detail = Some(playlist);
+                            self.playlist_selected = 0;
+                            self.playlist_detail_scroll = 0;
+                            self.set_view(View::PlaylistDetail);
+                        }
+                        Err(err) => self.error(format!("could not load playlist: {err}")),
+                    }
+                }
+                Loaded::Search {
+                    seq,
+                    epoch,
+                    query,
+                    result,
+                } => {
+                    if !self.load_is_current(seq, epoch) {
+                        continue;
+                    }
+                    self.busy = None;
+                    match result {
+                        Ok(result) => {
+                            self.search.hits = result
+                                .album
+                                .into_iter()
+                                .map(SearchHit::Album)
+                                .chain(result.artist.into_iter().map(SearchHit::Artist))
+                                .chain(result.song.into_iter().map(SearchHit::Song))
+                                .collect();
+                            self.search.selected = 0;
+                            self.search.scroll = 0;
+                            if self.view != View::Search {
+                                self.set_view(View::Search);
+                            }
+                            let found = self.search.hits.len();
+                            if found == 0 {
+                                self.status(format!("nothing found for “{query}”"));
+                            } else {
+                                self.status(format!("{found} results for “{query}”"));
+                            }
+                        }
+                        Err(err) => self.error(format!("search failed: {err}")),
+                    }
+                }
+                Loaded::PlayRank { generation, result } => {
+                    if generation != self.rank_generation {
+                        continue;
+                    }
+                    self.rank_pending = false;
+                    match result {
+                        Ok(albums) => {
+                            let mut rank: std::collections::HashMap<String, usize> =
+                                std::collections::HashMap::new();
+                            for album in albums {
+                                if let Some(artist_id) = album.artist_id {
+                                    let next = rank.len();
+                                    rank.entry(artist_id).or_insert(next);
+                                }
+                            }
+                            self.artist_play_rank = rank;
+                            self.rank_loaded = true;
+                            self.sort_artists();
+                        }
+                        Err(err) => {
+                            // One attempt is enough: the sort falls back to the
+                            // name order rather than asking on every repaint.
+                            self.rank_failed = true;
+                            self.error(format!("could not rank artists: {err}"));
+                        }
+                    }
+                }
+                Loaded::QueueAlbum {
+                    at_end,
+                    name,
+                    result,
+                } => match result {
+                    Ok(full) if !full.song.is_empty() => {
+                        let items = Self::to_queue_items(&full.song);
+                        self.enqueue(items, at_end);
+                    }
+                    Ok(_) => self.status(format!("{name} has no tracks")),
+                    Err(err) => self.error(format!("could not queue {name}: {err}")),
+                },
+            }
+        }
+    }
+
     /// Apply player events and the passage of time. Called on every tick and
     /// whenever the event loop wakes.
     pub fn pump(&mut self) {
-        // Before the player's events: a fetch that landed in the same tick may
-        // be what keeps an `Idle` from being the end of the queue.
+        // First: an answer that landed may be what keeps an `Idle` from being
+        // the end of the queue, or what fills the page the user is waiting on.
+        self.drain_loads();
         self.drain_auto_dj();
         for event in self.player.drain_events() {
             self.on_player_event(event);
@@ -2312,6 +2638,22 @@ impl App {
         if self.art.poll() {
             self.needs_redraw = true;
         }
+    }
+
+    /// Block until every background fetch has landed.
+    ///
+    /// For tests and scripted runs that drive `App` without an event loop. The
+    /// production loop never waits: it redraws as answers arrive.
+    pub fn wait_for_loads(&mut self) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.loader.pending() > 0 {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            self.pump();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        true
     }
 
     /// One player event, applied to the app's state.
@@ -2420,6 +2762,8 @@ impl App {
     /// movement between views has to clear the screen rather than diff it.
     pub fn set_view(&mut self, view: View) {
         if self.view != view {
+            self.nav_epoch += 1;
+            self.busy = None;
             self.nav_stack.push(self.location());
             // Going somewhere new is not "forward": the way ahead is a dead end
             // once you pick another door. Help is a modal, so it leaves the way
@@ -2459,6 +2803,8 @@ impl App {
 
     /// Put a history entry back on screen.
     fn restore(&mut self, target: Location) {
+        self.nav_epoch += 1;
+        self.busy = None;
         if let Some(page) = target.artist {
             self.artist_detail = Some(page.detail);
             self.artist_info = page.info;
@@ -2488,6 +2834,8 @@ impl App {
     /// Move to a top-level view from the rail: the back stack resets, because
     /// the rail is navigation, not a drill-down.
     pub fn jump_to_view(&mut self, view: View) {
+        self.nav_epoch += 1;
+        self.busy = None;
         if view == View::Queue {
             // Opening the queue shows where you are, not where you last looked.
             self.queue_pin = None;
@@ -4671,7 +5019,7 @@ mod tests {
     }
 
     #[test]
-    fn reordering_the_queue_keeps_the_position_to_resume_from() {
+    fn reordering_the_queue_keeps_the_position_and_never_seeks() {
         let mut app = app();
         app.settings.auto_dj = false;
         app.queue.replace(vec![track("a"), track("b"), track("c")]);
@@ -4682,14 +5030,14 @@ mod tests {
 
         app.move_queue_item(1);
 
-        // The player window is rebuilt, which restarts the stream. The spot
-        // to take again waits for the new file to load.
+        // The entry moved inside the player's playlist, so the stream never
+        // restarted: there is no seek to make and the bar stays where it was.
         assert_eq!(app.now.position, 42.0);
-        assert_eq!(app.pending_seek, Some(42.0));
+        assert_eq!(app.pending_seek, None, "nothing was reloaded");
 
         app.pump();
 
-        assert_eq!(app.pending_seek, None, "the seek is handed over once");
+        assert_eq!(app.pending_seek, None);
         assert_eq!(app.now.position, 42.0);
         assert_eq!(
             app.now.track.as_ref().map(|t| t.id.as_str()),
