@@ -2608,9 +2608,9 @@ fn key_hints(view: View) -> &'static str {
         View::ArtistDetail => "Tab pane · t songs · a next · A end · * row · Z artist · h back",
         View::Favorites => "Tab pane · w layout · a next · A end · * unstar",
         View::ListenLater => "w layout · z remove · a next · A end",
-        View::Playlists => "Enter open · h back",
+        View::Playlists => "Enter / l open · S shuffle play · h back",
         View::Search => "/ edit · Enter open/play · * star · o/i album/artist · a/A queue",
-        View::PlaylistDetail => "Enter play · * star · a next · A end · h back",
+        View::PlaylistDetail => "Enter play · S shuffle all · * star · a next · A end · h back",
         View::Queue => "Enter play · * star · x delete · C clear · J/K move · o/i album/artist",
         View::Help => "",
     }

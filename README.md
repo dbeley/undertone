@@ -79,7 +79,7 @@ mpv = "mpv"            # binary name or absolute path
 ```
 1-6        navigation: albums · artists · starred · later · lists · queue
 j / k      move down / up      Ctrl-d/u  page down / up
-h / l      left / right (wall) · back / forward
+h / l      left / right (wall) · back / forward (Lists: l opens)
 w          list / wall toggle  g / G   first / last
 Enter      open album · play track    p / Space  play / pause
 > / <      next / prev         f / b   seek ±10s
@@ -93,7 +93,8 @@ Z          star the album or artist the page is about
 o / i      album / artist of a queue or search row
 i          artist of the open album
 Tab        switch pane (artist)  t     albums / songs (artist)
-S / R      change sort / reload         q   quit
+S / R      sort / reload · playlists: S plays shuffled
+q          quit
 ```
 
 ## Development

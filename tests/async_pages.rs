@@ -62,6 +62,7 @@ impl SlowServer {
                         "getArtist" => r#""artist":{"id":"ar-1","name":"Artist One","album":[{"id":"al-1","name":"Album One"}]}"#.to_string(),
                         "getArtistInfo2" => r#""artistInfo2":{}"#.to_string(),
                         "getTopSongs" => r#""topSongs":{"song":[]}"#.to_string(),
+                        "getPlaylist" => r#""playlist":{"id":"pl-1","name":"Fixture List","entry":[{"id":"s-1","title":"Song One","duration":100}]}"#.to_string(),
                         _ => r#""error":{"code":0,"message":"unexpected endpoint"}"#.to_string(),
                     };
                     let body = format!(
@@ -227,6 +228,36 @@ fn the_album_wall_keeps_scrolling_while_the_next_page_is_in_flight() {
     assert!(app.wait_for_loads(), "the second page never landed");
     assert_eq!(app.albums.len(), App::ALBUM_PAGE + 20);
     assert!(app.albums_exhausted, "a short page ends the list");
+}
+
+#[test]
+fn shuffle_playing_a_playlist_returns_at_once_and_lands_when_it_is_ready() {
+    use undertone::subsonic::Playlist;
+
+    let server = SlowServer::start();
+    let mut app = app_on(&server);
+    app.playlists = vec![Playlist {
+        id: "pl-1".into(),
+        name: "Fixture List".into(),
+        song_count: Some(1),
+        ..Default::default()
+    }];
+    app.view = View::Playlists;
+
+    let started = Instant::now();
+    app.play_playlist_shuffled();
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < PROMPT,
+        "shuffle-playing a playlist blocked for {elapsed:?}"
+    );
+    assert!(app.queue.is_empty(), "nothing has arrived yet");
+
+    assert!(app.wait_for_loads(), "the playlist never landed");
+    assert!(app.queue.is_shuffled());
+    assert_eq!(app.queue.len(), 1);
+    assert_eq!(app.view, View::Playlists, "playing does not open the page");
 }
 
 #[test]

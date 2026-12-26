@@ -90,6 +90,8 @@ pub enum Loaded {
         name: String,
         result: Result<Album, String>,
     },
+    /// A playlist fetched to start shuffle-play from the list.
+    ShufflePlaylist { result: Result<Playlist, String> },
 }
 
 /// Threads fetching pages, and the channel their answers arrive on.

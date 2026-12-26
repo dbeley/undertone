@@ -1425,6 +1425,50 @@ impl App {
         self.play_current();
     }
 
+    /// `S` on a playlist: queue it and play it shuffled.
+    ///
+    /// From the list this fetches the playlist first, so the whole thing starts
+    /// without opening it; from the playlist page it uses what is already there.
+    pub fn play_playlist_shuffled(&mut self) {
+        match self.view {
+            View::Playlists => {
+                let Some(summary) = self.playlists.get(self.playlist_selected).cloned() else {
+                    self.status("no playlist under the cursor");
+                    return;
+                };
+                let id = summary.id;
+                let name = summary.name;
+                self.status(format!("loading {name}..."));
+                let client = self.client.clone();
+                self.loader.spawn(move || Loaded::ShufflePlaylist {
+                    result: client.playlist(&id).map_err(|err| err.to_string()),
+                });
+            }
+            View::PlaylistDetail => {
+                let Some(playlist) = self.playlist_detail.clone() else {
+                    return;
+                };
+                self.start_playlist_shuffled(playlist);
+            }
+            _ => {}
+        }
+    }
+
+    fn start_playlist_shuffled(&mut self, playlist: Playlist) {
+        if playlist.entry.is_empty() {
+            self.status("this playlist is empty");
+            return;
+        }
+        let items: Vec<QueueItem> = playlist.entry.iter().map(queue_item).collect();
+        // Turn shuffle on before replacing the queue: replace() rebuilds the
+        // order from the flag, and enabling it afterwards would pin the old
+        // first track in front instead of picking a random opener.
+        self.queue.set_shuffle(true);
+        self.queue.replace(items);
+        self.status(format!("playing {} shuffled", playlist.name));
+        self.play_current();
+    }
+
     /// The artist list (`2`), fetched once and kept.
     pub fn open_artists(&mut self) {
         if self.artists.is_empty() {
@@ -2620,6 +2664,10 @@ impl App {
                     Ok(_) => self.status(format!("{name} has no tracks")),
                     Err(err) => self.error(format!("could not queue {name}: {err}")),
                 },
+                Loaded::ShufflePlaylist { result } => match result {
+                    Ok(playlist) => self.start_playlist_shuffled(playlist),
+                    Err(err) => self.error(format!("could not load playlist: {err}")),
+                },
             }
         }
     }
@@ -3025,9 +3073,10 @@ impl App {
                 self.search.query.clear();
             }
             // On a wall, h/l and the horizontal arrows belong to the wall;
-            // everywhere else they walk the history, which makes `h`
-            // reversible.
+            // elsewhere they walk the history, except on the playlists list
+            // where `l` goes forward into the playlist like Enter.
             KeyCode::Char('h') | KeyCode::Left if !self.in_wall() => self.go_back(),
+            KeyCode::Char('l') | KeyCode::Right if self.view == View::Playlists => self.activate(),
             KeyCode::Char('l') | KeyCode::Right if !self.in_wall() => self.go_forward(),
             KeyCode::Esc => self.go_back(),
             KeyCode::Char('?') => self.set_view(View::Help),
@@ -3108,6 +3157,9 @@ impl App {
             KeyCode::Char('m') => self.toggle_mute(),
             KeyCode::Char('s') => self.toggle_shuffle(),
             KeyCode::Char('r') => self.cycle_repeat(),
+            KeyCode::Char('S') if matches!(self.view, View::Playlists | View::PlaylistDetail) => {
+                self.play_playlist_shuffled()
+            }
             KeyCode::Char('S') => self.cycle_sort(),
             KeyCode::Char('R') => {
                 // Re-read whichever list is on screen, and forget the playlist
@@ -4512,6 +4564,47 @@ mod tests {
         assert_eq!(app.queue.len(), 4, "the whole playlist is queued");
         assert_eq!(app.queue.position(), Some(2));
         assert_eq!(app.now.track.as_ref().map(|t| t.id.as_str()), Some("s2"));
+    }
+
+    #[test]
+    fn shuffle_play_queues_the_whole_playlist_in_shuffled_order() {
+        let mut app = app();
+        app.settings.auto_dj = false;
+        app.queue = Queue::with_seed(42);
+        let mut playlist = Playlist {
+            id: "pl1".into(),
+            name: "morning".into(),
+            ..Default::default()
+        };
+        playlist.entry = (0..4)
+            .map(|i| Song {
+                id: format!("s{i}"),
+                title: format!("song {i}"),
+                duration: Some(120),
+                ..Default::default()
+            })
+            .collect();
+        app.playlist_detail = Some(playlist);
+        app.view = View::PlaylistDetail;
+
+        app.handle_key(key(KeyCode::Char('S')));
+
+        assert!(app.queue.is_shuffled());
+        assert_eq!(app.queue.len(), 4, "the whole playlist is queued");
+        let playing: Vec<String> = app
+            .queue
+            .playback_items()
+            .iter()
+            .map(|item| item.id.clone())
+            .collect();
+        assert_ne!(playing[0], "s0", "the opener is random too: {playing:?}");
+        let mut sorted = playing.clone();
+        sorted.sort();
+        assert_eq!(sorted, vec!["s0", "s1", "s2", "s3"]);
+        assert_eq!(
+            app.now.track.as_ref().map(|track| track.id.as_str()),
+            Some(playing[0].as_str())
+        );
     }
 
     #[test]
