@@ -193,8 +193,8 @@ The server's playlists, with their size.
   Help     ?│
 ────────────────────────────────────────────────────────────────────────────────────────────────────────
 nothing playing                    │6 results for “fixture”         │next
-Enter on an album to start         │Enter open · h back             │end of queue
-                                   │                                │
+Enter on an album to start         │Enter / l open · S shuffle play │end of queue
+                                   │· h back                        │
                                    │                                │
 ```
 
