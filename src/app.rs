@@ -2327,7 +2327,7 @@ impl App {
         }
     }
 
-    /// Move the cursor by a screenful (Ctrl-d / Ctrl-u).
+    /// Move the cursor by a screenful (Ctrl-d/u, PageUp/PageDown).
     fn page(&mut self, direction: i32) {
         let len = self.cursor_len();
         if len == 0 {
@@ -3144,6 +3144,8 @@ impl App {
             KeyCode::Char('l') | KeyCode::Right if self.in_wall() => self.move_horizontal(1),
             KeyCode::Char('j') | KeyCode::Down => self.move_vertical(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_vertical(-1),
+            KeyCode::PageDown => self.page(1),
+            KeyCode::PageUp => self.page(-1),
             KeyCode::Char('g') => self.jump_cursor(0),
             KeyCode::Char('G') => self.jump_cursor(usize::MAX),
             KeyCode::Enter => self.activate(),
@@ -4070,6 +4072,24 @@ mod tests {
         // Clamped at the top rather than underflowing.
         app.handle_key(ctrl(KeyCode::Char('u')));
         app.handle_key(ctrl(KeyCode::Char('u')));
+        assert_eq!(app.selected, 0);
+    }
+
+    #[test]
+    fn page_up_and_page_down_move_like_ctrl_d_and_ctrl_u() {
+        let mut app = app();
+        app.layout = AlbumLayout::List;
+        app.albums = (0..60).map(|i| album(&i.to_string(), 1)).collect();
+        app.list_area = (100, 20);
+
+        app.handle_key(key(KeyCode::PageDown));
+        assert_eq!(app.selected, 6);
+        app.handle_key(key(KeyCode::PageDown));
+        assert_eq!(app.selected, 12);
+        app.handle_key(key(KeyCode::PageUp));
+        assert_eq!(app.selected, 6);
+        app.handle_key(key(KeyCode::PageUp));
+        app.handle_key(key(KeyCode::PageUp));
         assert_eq!(app.selected, 0);
     }
 

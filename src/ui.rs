@@ -2229,7 +2229,7 @@ fn draw_help(frame: &mut Frame, area: Rect) {
     let right = [
         HelpRow::Key("j / k", "down / up"),
         HelpRow::Key("h / l", "wall: left / right"),
-        HelpRow::Key("Ctrl-d / u", "half page"),
+        HelpRow::Key("Ctrl-d / u", "half page, PgUp/Dn"),
         HelpRow::Key("g / G", "first / last"),
         HelpRow::Key("w", "list / wall"),
         HelpRow::Key("*", "star / unstar row"),

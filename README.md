@@ -78,7 +78,7 @@ mpv = "mpv"            # binary name or absolute path
 
 ```
 1-6        navigation: albums · artists · starred · later · lists · queue
-j / k      move down / up      Ctrl-d/u  page down / up
+j / k      move down / up      Ctrl-d/u, PgUp/PgDn  page up / down
 h / l      left / right (wall) · back / forward (Lists: l opens)
 w          list / wall toggle  g / G   first / last
 Enter      open album · play track    p / Space  play / pause
